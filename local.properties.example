@@ -1,0 +1,6 @@
+# Copy to local.properties (which is gitignored) and fill in your local paths/keys.
+# sdk.dir=/Users/<you>/Library/Android/sdk
+
+# Optional: Pre-populate a Gemini API key at build time.
+# You can also set or override the key inside the app's Settings screen.
+GEMINI_API_KEY=

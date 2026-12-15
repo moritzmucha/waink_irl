@@ -1,0 +1,605 @@
+package com.waink.irl.ui.garage
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CutCornerShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
+import com.waink.irl.data.preferences.AppSettings
+import com.waink.irl.domain.model.MarketCurrency
+import com.waink.irl.domain.model.MarketRegion
+import com.waink.irl.domain.model.VehicleSighting
+import com.waink.irl.ui.components.ScanningRadarOverlay
+import com.waink.irl.ui.components.TargetReticleOverlay
+import com.waink.irl.ui.components.VehicleHudCard
+import com.waink.irl.ui.components.HudCloseButton
+import com.waink.irl.ui.components.MarketLocaleBottomSheet
+import com.waink.irl.ui.components.ReappraiseConfirmDialog
+import com.waink.irl.ui.components.SwipeableHudCardContainer
+import com.waink.irl.ui.components.VehiclePhotoBackdrop
+import com.waink.irl.ui.components.rememberPhotoAspectRatio
+import com.waink.irl.ui.components.vehicleTypeIcon
+import com.waink.irl.ui.theme.HudColors
+import com.waink.irl.ui.theme.rarityAccentColor
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+@Composable
+fun GarageScreen(
+    viewModel: GarageViewModel,
+    onBack: () -> Unit
+) {
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    var openedSightingId by remember { mutableStateOf<Long?>(null) }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            containerColor = HudColors.Obsidian,
+            topBar = {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back to scanner",
+                            tint = HudColors.TextPrimary
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "GARAGE",
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = HudColors.TextPrimary
+                        )
+                        Text(
+                            text = "WAiNK_irl // LOGGED SIGHTINGS",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = HudColors.CashEmerald
+                        )
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // Fleet Telemetry Summary Strip
+                Surface(
+                    shape = CutCornerShape(topStart = 14.dp, bottomEnd = 14.dp),
+                    color = HudColors.SurfaceDark,
+                    border = BorderStroke(1.dp, HudColors.HairlineBorder)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        StatBlock(label = "SPOTTED", value = uiState.totalCount.toString(), color = HudColors.TextPrimary)
+                        StatBlock(label = "CARS", value = uiState.carCount.toString(), color = HudColors.ElectricCyan)
+                        StatBlock(label = "BIKES", value = uiState.motorcycleCount.toString(), color = HudColors.AmberGold)
+                        StatBlock(label = "OTHER", value = uiState.otherVehicleCount.toString(), color = HudColors.NeonMagenta)
+                        StatBlock(label = "EST. FLEET", value = uiState.fleetValueSummary, color = HudColors.CashEmerald)
+                    }
+                }
+
+                // Search input
+                OutlinedTextField(
+                    value = uiState.searchQuery,
+                    onValueChange = viewModel::setSearchQuery,
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    placeholder = {
+                        Text(
+                            text = "Search make, model, year, region...",
+                            color = HudColors.TextMuted
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = null,
+                            tint = HudColors.TextSecondary
+                        )
+                    },
+                    trailingIcon = {
+                        if (uiState.searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { viewModel.setSearchQuery("") }) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Clear search",
+                                    tint = HudColors.TextSecondary
+                                )
+                            }
+                        }
+                    },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = HudColors.CashEmerald,
+                        unfocusedBorderColor = HudColors.HairlineBorder,
+                        focusedTextColor = HudColors.TextPrimary,
+                        unfocusedTextColor = HudColors.TextPrimary,
+                        focusedContainerColor = HudColors.SurfaceDark,
+                        unfocusedContainerColor = HudColors.SurfaceDark
+                    ),
+                    shape = CutCornerShape(topStart = 10.dp, bottomEnd = 10.dp)
+                )
+
+                // Filter Chips (scrollable across all vehicle categories)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(GarageFilter.entries) { filter ->
+                        val active = uiState.filter == filter
+                        Surface(
+                            modifier = Modifier.clickable { viewModel.setFilter(filter) },
+                            shape = CutCornerShape(topStart = 8.dp, bottomEnd = 8.dp),
+                            color = if (active) HudColors.CashEmerald.copy(alpha = 0.2f) else HudColors.SurfaceDark,
+                            border = BorderStroke(
+                                1.dp,
+                                if (active) HudColors.CashEmerald else HudColors.HairlineBorder
+                            )
+                        ) {
+                            Text(
+                                text = filter.label,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (active) HudColors.CashEmerald else HudColors.TextSecondary,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Sighting List
+                if (uiState.sightings.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = if (uiState.totalCount == 0) "GARAGE EMPTY" else "NO MATCHING SIGHTINGS",
+                                style = MaterialTheme.typography.headlineSmall,
+                                color = HudColors.TextSecondary
+                            )
+                            Text(
+                                text = if (uiState.totalCount == 0) {
+                                    "Snap a photo of any vehicle (car, motorcycle, truck, boat, aircraft, etc.) and it will appear here automatically."
+                                } else {
+                                    "Try clearing your filter or search query."
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = HudColors.TextMuted
+                            )
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        contentPadding = PaddingValues(bottom = 24.dp)
+                    ) {
+                        items(uiState.sightings, key = { it.id }) { sighting ->
+                            SightingLogRow(
+                                sighting = sighting,
+                                onClick = { openedSightingId = sighting.id },
+                                onDelete = { viewModel.deleteSighting(sighting) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Full-Screen HUD Overlay Pager (swipe left/right between photos, swipe card down to view photo)
+        openedSightingId?.let { initialId ->
+            if (uiState.sightings.isEmpty()) {
+                LaunchedEffect(Unit) { openedSightingId = null }
+            } else {
+                val initialIndex = remember(initialId) {
+                    uiState.sightings.indexOfFirst { it.id == initialId }.coerceAtLeast(0)
+                }
+                SightingDetailPagerOverlay(
+                    sightings = uiState.sightings,
+                    initialIndex = initialIndex,
+                    settings = settings,
+                    reappraisingSightingId = uiState.reappraisingSightingId,
+                    reappraiseError = uiState.reappraiseError,
+                    onRegionSelected = viewModel::setMarketRegion,
+                    onCurrencySelected = viewModel::setMarketCurrency,
+                    onCoupledChanged = viewModel::setCoupledRegionCurrency,
+                    onReappraise = viewModel::reappraiseSighting,
+                    onCancelReappraise = viewModel::cancelReappraise,
+                    onDismissError = viewModel::dismissReappraiseError,
+                    onDismiss = {
+                        viewModel.cancelReappraise()
+                        viewModel.dismissReappraiseError()
+                        openedSightingId = null
+                    },
+                    onDelete = { sighting ->
+                        viewModel.deleteSighting(sighting)
+                        if (uiState.sightings.size <= 1) {
+                            openedSightingId = null
+                        }
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatBlock(label: String, value: String, color: Color) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = HudColors.TextMuted
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleMedium.copy(
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Black
+            ),
+            color = color
+        )
+    }
+}
+
+@Composable
+private fun SightingLogRow(
+    sighting: VehicleSighting,
+    onClick: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val result = sighting.recognition
+    val accent = rarityAccentColor(result.rarityTier)
+    val timestampLabel = remember(sighting.capturedAtEpochMs) {
+        SimpleDateFormat("MMM d • HH:mm", Locale.US).format(Date(sighting.capturedAtEpochMs))
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        shape = CutCornerShape(topStart = 12.dp, bottomEnd = 12.dp),
+        color = HudColors.SurfaceDark,
+        border = BorderStroke(1.dp, HudColors.HairlineBorder)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(IntrinsicSize.Min)
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(4.dp)
+                    .fillMaxHeight()
+                    .background(accent)
+            )
+
+            AsyncImage(
+                model = File(sighting.photoPath),
+                contentDescription = "${result.make} ${result.model}",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(92.dp)
+                    .padding(8.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(HudColors.SurfaceElevated)
+            )
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(vertical = 10.dp, horizontal = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = vehicleTypeIcon(result.vehicleType),
+                        contentDescription = result.vehicleType.label,
+                        tint = accent,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = "${result.modelYearDisplay} • ${result.make.uppercase(Locale.US)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = HudColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Text(
+                    text = result.fullModelTitle,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = HudColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = result.headlineFormattedValue,
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Black
+                        ),
+                        color = HudColors.CashEmerald
+                    )
+                    Text(
+                        text = "${result.marketRegion.flagEmoji} ${result.marketRegion.code} • ${result.currency.code}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = HudColors.TextMuted
+                    )
+                }
+
+                Text(
+                    text = "$timestampLabel • ${result.rarityTier.label}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = HudColors.TextMuted
+                )
+            }
+
+            IconButton(
+                onClick = onDelete,
+                modifier = Modifier.align(Alignment.CenterVertically)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.DeleteOutline,
+                    contentDescription = "Delete sighting",
+                    tint = HudColors.TextMuted,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SightingDetailPagerOverlay(
+    sightings: List<VehicleSighting>,
+    initialIndex: Int,
+    settings: AppSettings,
+    reappraisingSightingId: Long?,
+    reappraiseError: String?,
+    onRegionSelected: (MarketRegion) -> Unit,
+    onCurrencySelected: (MarketCurrency) -> Unit,
+    onCoupledChanged: (Boolean) -> Unit,
+    onReappraise: (VehicleSighting) -> Unit,
+    onCancelReappraise: () -> Unit,
+    onDismissError: () -> Unit,
+    onDismiss: () -> Unit,
+    onDelete: (VehicleSighting) -> Unit
+) {
+    BackHandler(onBack = onDismiss)
+
+    val safeInitial = initialIndex.coerceIn(0, (sightings.size - 1).coerceAtLeast(0))
+    val pagerState = rememberPagerState(
+        initialPage = safeInitial,
+        pageCount = { sightings.size }
+    )
+    var isCardCollapsed by remember { mutableStateOf(false) }
+    var pendingReappraiseSighting by remember { mutableStateOf<VehicleSighting?>(null) }
+    var localeSheetSighting by remember { mutableStateOf<VehicleSighting?>(null) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(HudColors.Obsidian)
+    ) {
+        HorizontalPager(
+            state = pagerState,
+            key = { index -> sightings[index].id },
+            modifier = Modifier.fillMaxSize()
+        ) { page ->
+            val sighting = sightings[page]
+            val isReappraisingThis = reappraisingSightingId == sighting.id
+            val accent = rarityAccentColor(sighting.recognition.rarityTier)
+            Box(modifier = Modifier.fillMaxSize()) {
+                VehiclePhotoBackdrop(
+                    photoPath = sighting.photoPath,
+                    contentDescription = "Logged vehicle photo"
+                )
+
+                if (isReappraisingThis) {
+                    ScanningRadarOverlay(
+                        statusLabel = "RE-APPRAISING // ${settings.valuationLocale.marketRegion.code} • ${settings.valuationLocale.currency.code}...",
+                        onCancelClick = onCancelReappraise
+                    )
+                } else if (!isCardCollapsed) {
+                    sighting.recognition.boundingBox?.let { box ->
+                        val photoAspectRatio = rememberPhotoAspectRatio(sighting.photoPath)
+                        TargetReticleOverlay(
+                            boundingBox = box,
+                            accentColor = accent,
+                            imageAspectRatio = photoAspectRatio
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(340.dp)
+                            .align(Alignment.BottomCenter)
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color.Transparent, HudColors.Obsidian.copy(alpha = 0.94f))
+                                )
+                            )
+                    )
+                }
+
+                SwipeableHudCardContainer(
+                    isCollapsed = isCardCollapsed,
+                    onCollapsedChange = { isCardCollapsed = it },
+                    collapsedPillLabel = "${sighting.recognition.make} ${sighting.recognition.fullModelTitle}",
+                    accentColor = accent,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(horizontal = 14.dp, vertical = 14.dp)
+                ) {
+                    VehicleHudCard(
+                        result = sighting.recognition,
+                        isLogged = true,
+                        isRevaluating = isReappraisingThis,
+                        onReappraiseClick = { pendingReappraiseSighting = sighting },
+                        onChangeMarketClick = { localeSheetSighting = sighting },
+                        onDeleteLogClick = { onDelete(sighting) },
+                        onScanNextClick = onDismiss,
+                        primaryActionLabel = "CLOSE"
+                    )
+                }
+            }
+        }
+
+        // Top-left photo index pill when browsing multiple garage photos
+        if (sightings.size > 1) {
+            val currentDisplayIndex = (pagerState.currentPage + 1).coerceIn(1, sightings.size)
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .padding(16.dp),
+                shape = CutCornerShape(topStart = 8.dp, bottomEnd = 8.dp),
+                color = HudColors.GlassBackdrop,
+                border = BorderStroke(1.dp, HudColors.HairlineBorder)
+            ) {
+                Text(
+                    text = "$currentDisplayIndex / ${sightings.size}",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = HudColors.TextPrimary,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+            }
+        }
+
+        reappraiseError?.let { errorMsg ->
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 68.dp, start = 16.dp, end = 16.dp)
+                    .clickable(onClick = onDismissError),
+                shape = CutCornerShape(8.dp),
+                color = HudColors.GlassBackdrop,
+                border = BorderStroke(1.dp, HudColors.AlertCrimson.copy(alpha = 0.8f))
+            ) {
+                Text(
+                    text = errorMsg,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = HudColors.AlertCrimson,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                )
+            }
+        }
+
+        HudCloseButton(
+            onClick = onDismiss,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .statusBarsPadding()
+                .padding(16.dp)
+        )
+    }
+
+    localeSheetSighting?.let { sighting ->
+        MarketLocaleBottomSheet(
+            locale = settings.valuationLocale,
+            onRegionSelected = onRegionSelected,
+            onCurrencySelected = onCurrencySelected,
+            onCoupledChanged = onCoupledChanged,
+            onDismiss = { localeSheetSighting = null },
+            showRevaluateAction = true,
+            onRevaluateClick = { pendingReappraiseSighting = sighting }
+        )
+    }
+
+    pendingReappraiseSighting?.let { sighting ->
+        ReappraiseConfirmDialog(
+            settings = settings,
+            onConfirm = {
+                pendingReappraiseSighting = null
+                onReappraise(sighting)
+            },
+            onDismiss = { pendingReappraiseSighting = null }
+        )
+    }
+}
