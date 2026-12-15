@@ -7,6 +7,7 @@ import com.waink.irl.data.preferences.SettingsRepository
 import com.waink.irl.data.recognition.DemoVehicleRecognitionEngine
 import com.waink.irl.data.recognition.GeminiVehicleRecognitionEngine
 import com.waink.irl.data.recognition.LocalVehicleDetector
+import com.waink.irl.data.recognition.OpenAiCompatibleRecognitionEngine
 import com.waink.irl.data.recognition.VehicleRecognitionCoordinator
 
 class AppContainer(application: Application) {
@@ -15,8 +16,10 @@ class AppContainer(application: Application) {
     val sightingRepository: SightingRepository = SightingRepository(database.sightingDao())
     val localVehicleDetector: LocalVehicleDetector = LocalVehicleDetector(application)
     val geminiEngine: GeminiVehicleRecognitionEngine = GeminiVehicleRecognitionEngine()
+    val openAiCompatibleEngine: OpenAiCompatibleRecognitionEngine = OpenAiCompatibleRecognitionEngine()
     val recognitionCoordinator: VehicleRecognitionCoordinator = VehicleRecognitionCoordinator(
         geminiEngine = geminiEngine,
+        openAiEngine = openAiCompatibleEngine,
         demoEngine = DemoVehicleRecognitionEngine()
     )
 }

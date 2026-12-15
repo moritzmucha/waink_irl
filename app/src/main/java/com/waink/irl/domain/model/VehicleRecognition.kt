@@ -64,7 +64,14 @@ data class NormalizedBoundingBox(
 
 enum class RecognitionProvider(val badgeLabel: String) {
     GEMINI("GEMINI AI"),
-    DEMO("DEMO MODE")
+    OPENAI("OPENAI"),
+    OPENROUTER("OPENROUTER"),
+    GROQ("GROQ"),
+    CUSTOM("CUSTOM AI"),
+    DEMO("DEMO MODE");
+
+    val isLiveCloud: Boolean
+        get() = this != DEMO
 }
 
 data class VehicleRecognitionResult(

@@ -27,6 +27,73 @@ private val Context.settingsDataStore: DataStore<Preferences> by preferencesData
     name = "waink_irl_settings"
 )
 
+enum class AiProvider(
+    val wireValue: String,
+    val displayName: String,
+    val shortLabel: String,
+    val defaultBaseUrl: String,
+    val apiKeyLabel: String,
+    val apiKeyPlaceholder: String,
+    val requiresApiKey: Boolean,
+    val recognitionProvider: RecognitionProvider
+) {
+    GEMINI(
+        wireValue = "GEMINI",
+        displayName = "Google Gemini",
+        shortLabel = "Gemini",
+        defaultBaseUrl = "https://generativelanguage.googleapis.com",
+        apiKeyLabel = "Gemini API Key",
+        apiKeyPlaceholder = "AIza...",
+        requiresApiKey = true,
+        recognitionProvider = RecognitionProvider.GEMINI
+    ),
+    OPENAI(
+        wireValue = "OPENAI",
+        displayName = "OpenAI",
+        shortLabel = "OpenAI",
+        defaultBaseUrl = "https://api.openai.com/v1",
+        apiKeyLabel = "OpenAI API Key",
+        apiKeyPlaceholder = "sk-...",
+        requiresApiKey = true,
+        recognitionProvider = RecognitionProvider.OPENAI
+    ),
+    OPENROUTER(
+        wireValue = "OPENROUTER",
+        displayName = "OpenRouter",
+        shortLabel = "OpenRouter",
+        defaultBaseUrl = "https://openrouter.ai/api/v1",
+        apiKeyLabel = "OpenRouter API Key",
+        apiKeyPlaceholder = "sk-or-...",
+        requiresApiKey = true,
+        recognitionProvider = RecognitionProvider.OPENROUTER
+    ),
+    GROQ(
+        wireValue = "GROQ",
+        displayName = "Groq",
+        shortLabel = "Groq",
+        defaultBaseUrl = "https://api.groq.com/openai/v1",
+        apiKeyLabel = "Groq API Key",
+        apiKeyPlaceholder = "gsk_...",
+        requiresApiKey = true,
+        recognitionProvider = RecognitionProvider.GROQ
+    ),
+    CUSTOM(
+        wireValue = "CUSTOM",
+        displayName = "Custom Endpoint",
+        shortLabel = "Custom",
+        defaultBaseUrl = "http://192.168.1.100:11434/v1",
+        apiKeyLabel = "API Key (Optional for Local)",
+        apiKeyPlaceholder = "Optional bearer token...",
+        requiresApiKey = false,
+        recognitionProvider = RecognitionProvider.CUSTOM
+    );
+
+    companion object {
+        fun fromWire(value: String?): AiProvider =
+            entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) } ?: GEMINI
+    }
+}
+
 enum class CaptureMode(
     val wireValue: String,
     val displayName: String,
@@ -113,49 +180,152 @@ enum class CameraFlashMode(val wireValue: String) {
 }
 
 @Serializable
-data class GeminiModelSpec(
+data class VisionModelSpec(
     val modelId: String,
     val displayName: String,
     val description: String
 ) {
     companion object {
-        val FLASH_3_5_LITE = GeminiModelSpec(
+        // Gemini presets
+        val GEMINI_FLASH_3_5_LITE = VisionModelSpec(
             modelId = "gemini-3.5-flash-lite",
             displayName = "Gemini 3.5 Flash-Lite",
             description = "Low-latency Flash-Lite model"
         )
-        val FLASH_3_8 = GeminiModelSpec(
+        val GEMINI_FLASH_3_8 = VisionModelSpec(
             modelId = "gemini-3.8-flash",
             displayName = "Gemini 3.8 Flash",
             description = "High-accuracy Flash model"
         )
-        val FLASH_LITE_LATEST = GeminiModelSpec(
+        val GEMINI_FLASH_LITE_LATEST = VisionModelSpec(
             modelId = "gemini-flash-lite-latest",
             displayName = "Gemini Flash-Lite (Latest)",
             description = "Auto-updating latest lightweight Flash-Lite model"
         )
-        val FLASH_LATEST = GeminiModelSpec(
+        val GEMINI_FLASH_LATEST = VisionModelSpec(
             modelId = "gemini-flash-latest",
             displayName = "Gemini Flash (Latest)",
             description = "Auto-updating latest stable Flash model"
         )
 
-        val DEFAULT_PRESETS: List<GeminiModelSpec> = listOf(
-            FLASH_3_5_LITE,
-            FLASH_3_8,
-            FLASH_LITE_LATEST,
-            FLASH_LATEST
+        // OpenAI presets
+        val OPENAI_GPT_4_1_MINI = VisionModelSpec(
+            modelId = "gpt-4.1-mini",
+            displayName = "GPT-4.1 mini",
+            description = "Fast, cost-effective OpenAI vision model"
+        )
+        val OPENAI_GPT_4_1 = VisionModelSpec(
+            modelId = "gpt-4.1",
+            displayName = "GPT-4.1",
+            description = "High-accuracy OpenAI flagship vision model"
+        )
+        val OPENAI_GPT_4O_MINI = VisionModelSpec(
+            modelId = "gpt-4o-mini",
+            displayName = "GPT-4o mini",
+            description = "Compact multimodal OpenAI model"
+        )
+        val OPENAI_GPT_4O = VisionModelSpec(
+            modelId = "gpt-4o",
+            displayName = "GPT-4o",
+            description = "Omni multimodal OpenAI model"
         )
 
-        fun fromId(id: String?, available: List<GeminiModelSpec> = DEFAULT_PRESETS): GeminiModelSpec {
+        // OpenRouter presets
+        val OPENROUTER_GEMINI_FLASH = VisionModelSpec(
+            modelId = "google/gemini-2.5-flash",
+            displayName = "Gemini 2.5 Flash",
+            description = "Fast multimodal vision via OpenRouter"
+        )
+        val OPENROUTER_GPT_4_1_MINI = VisionModelSpec(
+            modelId = "openai/gpt-4.1-mini",
+            displayName = "GPT-4.1 mini",
+            description = "OpenAI mini vision via OpenRouter"
+        )
+        val OPENROUTER_CLAUDE_HAIKU = VisionModelSpec(
+            modelId = "anthropic/claude-haiku-4.5",
+            displayName = "Claude Haiku 4.5",
+            description = "Fast Anthropic vision model via OpenRouter"
+        )
+        val OPENROUTER_QWEN_VL = VisionModelSpec(
+            modelId = "qwen/qwen2.5-vl-72b-instruct",
+            displayName = "Qwen 2.5 VL 72B",
+            description = "Strong open-weight vehicle vision via OpenRouter"
+        )
+
+        // Groq presets
+        val GROQ_LLAMA_4_SCOUT = VisionModelSpec(
+            modelId = "meta-llama/llama-4-scout-17b-16e-instruct",
+            displayName = "Llama 4 Scout 17B",
+            description = "Ultra-low-latency multimodal vision on Groq"
+        )
+        val GROQ_LLAMA_4_MAVERICK = VisionModelSpec(
+            modelId = "meta-llama/llama-4-maverick-17b-128e-instruct",
+            displayName = "Llama 4 Maverick 17B",
+            description = "Higher-capacity Llama 4 vision on Groq"
+        )
+
+        // Custom OpenAI-compatible presets (Ollama / LM Studio / vLLM / Fireworks / xAI)
+        val CUSTOM_QWEN_VL = VisionModelSpec(
+            modelId = "qwen2.5vl:7b",
+            displayName = "Qwen 2.5 VL 7B",
+            description = "Popular local Ollama vision model"
+        )
+        val CUSTOM_GEMMA_3 = VisionModelSpec(
+            modelId = "gemma3:12b",
+            displayName = "Gemma 3 12B",
+            description = "Multimodal local vision model"
+        )
+        val CUSTOM_LLAMA_VISION = VisionModelSpec(
+            modelId = "llama3.2-vision:11b",
+            displayName = "Llama 3.2 Vision 11B",
+            description = "Local vision model via Ollama / LM Studio"
+        )
+
+        fun defaultPresets(provider: AiProvider): List<VisionModelSpec> = when (provider) {
+            AiProvider.GEMINI -> listOf(
+                GEMINI_FLASH_3_5_LITE,
+                GEMINI_FLASH_3_8,
+                GEMINI_FLASH_LITE_LATEST,
+                GEMINI_FLASH_LATEST
+            )
+            AiProvider.OPENAI -> listOf(
+                OPENAI_GPT_4_1_MINI,
+                OPENAI_GPT_4_1,
+                OPENAI_GPT_4O_MINI,
+                OPENAI_GPT_4O
+            )
+            AiProvider.OPENROUTER -> listOf(
+                OPENROUTER_GEMINI_FLASH,
+                OPENROUTER_GPT_4_1_MINI,
+                OPENROUTER_CLAUDE_HAIKU,
+                OPENROUTER_QWEN_VL
+            )
+            AiProvider.GROQ -> listOf(
+                GROQ_LLAMA_4_SCOUT,
+                GROQ_LLAMA_4_MAVERICK
+            )
+            AiProvider.CUSTOM -> listOf(
+                CUSTOM_QWEN_VL,
+                CUSTOM_GEMMA_3,
+                CUSTOM_LLAMA_VISION
+            )
+        }
+
+        fun defaultModel(provider: AiProvider): VisionModelSpec = defaultPresets(provider).first()
+
+        fun fromId(
+            provider: AiProvider,
+            id: String?,
+            available: List<VisionModelSpec> = defaultPresets(provider)
+        ): VisionModelSpec {
             val cleaned = id?.trim()?.removePrefix("models/").orEmpty()
-            if (cleaned.isEmpty()) return FLASH_3_5_LITE
+            if (cleaned.isEmpty()) return defaultModel(provider)
             return available.firstOrNull { it.modelId == cleaned }
-                ?: DEFAULT_PRESETS.firstOrNull { it.modelId == cleaned }
-                ?: GeminiModelSpec(
+                ?: defaultPresets(provider).firstOrNull { it.modelId == cleaned }
+                ?: VisionModelSpec(
                     modelId = cleaned,
                     displayName = cleaned,
-                    description = "Custom Gemini model from your API key"
+                    description = "Custom ${provider.shortLabel} model"
                 )
         }
     }
@@ -163,20 +333,37 @@ data class GeminiModelSpec(
 
 data class AppSettings(
     val valuationLocale: ValuationLocalePreference = ValuationLocalePreference(),
-    val geminiApiKey: String = BuildConfig.DEFAULT_GEMINI_API_KEY,
-    val geminiModel: GeminiModelSpec = GeminiModelSpec.FLASH_3_5_LITE,
-    val availableModels: List<GeminiModelSpec> = GeminiModelSpec.DEFAULT_PRESETS,
+    val selectedProvider: AiProvider = AiProvider.GEMINI,
+    val activeApiKey: String = BuildConfig.DEFAULT_GEMINI_API_KEY,
+    val customBaseUrl: String = AiProvider.CUSTOM.defaultBaseUrl,
+    val activeModel: VisionModelSpec = VisionModelSpec.GEMINI_FLASH_3_5_LITE,
+    val availableModels: List<VisionModelSpec> = VisionModelSpec.defaultPresets(AiProvider.GEMINI),
     val demoModeEnabled: Boolean = BuildConfig.DEFAULT_GEMINI_API_KEY.isBlank(),
     val autoLogSightings: Boolean = true,
     val cameraFlashMode: CameraFlashMode = CameraFlashMode.AUTO,
     val latencyProfile: LatencyProfile = LatencyProfile.ACCURATE,
     val captureMode: CaptureMode = CaptureMode.LIVE
 ) {
-    val hasApiKey: Boolean
-        get() = geminiApiKey.trim().isNotEmpty()
+    val activeBaseUrl: String
+        get() = if (selectedProvider == AiProvider.CUSTOM) {
+            customBaseUrl.trim().ifEmpty { AiProvider.CUSTOM.defaultBaseUrl }
+        } else {
+            selectedProvider.defaultBaseUrl
+        }
+
+    val isProviderConfigured: Boolean
+        get() = if (selectedProvider.requiresApiKey) {
+            activeApiKey.trim().isNotEmpty()
+        } else {
+            activeBaseUrl.startsWith("http://") || activeBaseUrl.startsWith("https://")
+        }
 
     val effectiveProvider: RecognitionProvider
-        get() = if (demoModeEnabled || !hasApiKey) RecognitionProvider.DEMO else RecognitionProvider.GEMINI
+        get() = if (demoModeEnabled || !isProviderConfigured) {
+            RecognitionProvider.DEMO
+        } else {
+            selectedProvider.recognitionProvider
+        }
 }
 
 class SettingsRepository(private val context: Context) {
@@ -187,14 +374,34 @@ class SettingsRepository(private val context: Context) {
         val MARKET_REGION = stringPreferencesKey("market_region")
         val MARKET_CURRENCY = stringPreferencesKey("market_currency")
         val COUPLE_REGION_CURRENCY = booleanPreferencesKey("couple_region_currency")
-        val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
-        val GEMINI_MODEL = stringPreferencesKey("gemini_model")
-        val CACHED_AVAILABLE_MODELS = stringPreferencesKey("cached_available_models")
+        val SELECTED_AI_PROVIDER = stringPreferencesKey("selected_ai_provider")
+        val CUSTOM_BASE_URL = stringPreferencesKey("custom_base_url")
         val DEMO_MODE_ENABLED = booleanPreferencesKey("demo_mode_enabled")
         val AUTO_LOG_SIGHTINGS = booleanPreferencesKey("auto_log_sightings")
         val CAMERA_FLASH_MODE = stringPreferencesKey("camera_flash_mode")
         val LATENCY_PROFILE = stringPreferencesKey("latency_profile")
         val CAPTURE_MODE = stringPreferencesKey("capture_mode")
+
+        fun apiKeyFor(provider: AiProvider) =
+            if (provider == AiProvider.GEMINI) {
+                stringPreferencesKey("gemini_api_key")
+            } else {
+                stringPreferencesKey("provider_api_key_${provider.wireValue.lowercase()}")
+            }
+
+        fun modelFor(provider: AiProvider) =
+            if (provider == AiProvider.GEMINI) {
+                stringPreferencesKey("gemini_model")
+            } else {
+                stringPreferencesKey("provider_model_${provider.wireValue.lowercase()}")
+            }
+
+        fun cachedModelsFor(provider: AiProvider) =
+            if (provider == AiProvider.GEMINI) {
+                stringPreferencesKey("cached_available_models")
+            } else {
+                stringPreferencesKey("provider_cached_models_${provider.wireValue.lowercase()}")
+            }
     }
 
     val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data
@@ -214,16 +421,25 @@ class SettingsRepository(private val context: Context) {
                 MarketCurrency.fromCode(prefs[Keys.MARKET_CURRENCY] ?: region.defaultCurrency.code)
             }
 
-            val storedKey = prefs[Keys.GEMINI_API_KEY]
-            val resolvedKey = storedKey ?: BuildConfig.DEFAULT_GEMINI_API_KEY
-            val demoDefault = resolvedKey.isBlank()
+            val provider = AiProvider.fromWire(prefs[Keys.SELECTED_AI_PROVIDER])
+            val storedKey = prefs[Keys.apiKeyFor(provider)]
+            val resolvedKey = storedKey ?: if (provider == AiProvider.GEMINI) BuildConfig.DEFAULT_GEMINI_API_KEY else ""
+            val customUrl = prefs[Keys.CUSTOM_BASE_URL]?.takeIf { it.isNotBlank() } ?: AiProvider.CUSTOM.defaultBaseUrl
 
-            val cachedModels = prefs[Keys.CACHED_AVAILABLE_MODELS]?.let { raw ->
-                runCatching { json.decodeFromString<List<GeminiModelSpec>>(raw) }
+            val demoDefault = provider.requiresApiKey && resolvedKey.isBlank()
+
+            val cachedModels = prefs[Keys.cachedModelsFor(provider)]?.let { raw ->
+                runCatching { json.decodeFromString<List<VisionModelSpec>>(raw) }
                     .getOrNull()
-                    ?.let { GeminiModelRanking.rankModels(it) }
+                    ?.let { VisionModelRanking.rankModels(provider, it) }
                     ?.takeIf { it.isNotEmpty() }
-            } ?: GeminiModelSpec.DEFAULT_PRESETS
+            } ?: VisionModelSpec.defaultPresets(provider)
+
+            val activeModel = VisionModelSpec.fromId(
+                provider = provider,
+                id = prefs[Keys.modelFor(provider)],
+                available = cachedModels
+            )
 
             AppSettings(
                 valuationLocale = ValuationLocalePreference(
@@ -231,8 +447,10 @@ class SettingsRepository(private val context: Context) {
                     currency = currency,
                     isCoupled = isCoupled
                 ),
-                geminiApiKey = resolvedKey,
-                geminiModel = GeminiModelSpec.fromId(prefs[Keys.GEMINI_MODEL], cachedModels),
+                selectedProvider = provider,
+                activeApiKey = resolvedKey,
+                customBaseUrl = customUrl,
+                activeModel = activeModel,
                 availableModels = cachedModels,
                 demoModeEnabled = prefs[Keys.DEMO_MODE_ENABLED] ?: demoDefault,
                 autoLogSightings = prefs[Keys.AUTO_LOG_SIGHTINGS] ?: true,
@@ -273,29 +491,45 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
-    suspend fun setGeminiApiKey(apiKey: String) {
+    suspend fun setSelectedProvider(provider: AiProvider) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.SELECTED_AI_PROVIDER] = provider.wireValue
+        }
+    }
+
+    suspend fun setProviderApiKey(provider: AiProvider, apiKey: String) {
         val trimmed = apiKey.trim()
         context.settingsDataStore.edit { prefs ->
-            prefs[Keys.GEMINI_API_KEY] = trimmed
-            // Automatically exit demo mode when the user saves a non-empty key
-            if (trimmed.isNotEmpty()) {
+            prefs[Keys.apiKeyFor(provider)] = trimmed
+            if (trimmed.isNotEmpty() || !provider.requiresApiKey) {
                 prefs[Keys.DEMO_MODE_ENABLED] = false
             }
         }
     }
 
-    suspend fun setGeminiModel(model: GeminiModelSpec) {
+    suspend fun setCustomBaseUrl(baseUrl: String) {
+        val trimmed = baseUrl.trim().trimEnd('/')
         context.settingsDataStore.edit { prefs ->
-            prefs[Keys.GEMINI_MODEL] = model.modelId
+            prefs[Keys.CUSTOM_BASE_URL] = trimmed
+            if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+                prefs[Keys.DEMO_MODE_ENABLED] = false
+            }
         }
     }
 
-    suspend fun setCachedAvailableModels(models: List<GeminiModelSpec>) {
+    suspend fun setProviderModel(provider: AiProvider, model: VisionModelSpec) {
         context.settingsDataStore.edit { prefs ->
+            prefs[Keys.modelFor(provider)] = model.modelId
+        }
+    }
+
+    suspend fun setCachedAvailableModels(provider: AiProvider, models: List<VisionModelSpec>) {
+        context.settingsDataStore.edit { prefs ->
+            val key = Keys.cachedModelsFor(provider)
             if (models.isEmpty()) {
-                prefs.remove(Keys.CACHED_AVAILABLE_MODELS)
+                prefs.remove(key)
             } else {
-                prefs[Keys.CACHED_AVAILABLE_MODELS] = json.encodeToString(models)
+                prefs[key] = json.encodeToString(models)
             }
         }
     }

@@ -11,8 +11,9 @@ A native Android app (Kotlin, Jetpack Compose, CameraX, MediaPipe, Room) that id
   - **Photo Mode & Gallery Import**: Switchable to pure manual photo mode in Settings, with gallery photo import and full sensor-driven orientation handling even when system Auto-Rotate is off.
 - **Multi-Lens Camera Control**
   - Discovers exposed rear lenses (ultra-wide, wide, telephoto) with quick lens chips and continuous pinch-to-zoom auto lens switching, plus persisted flash mode.
-- **Gemini Vision Engine + Offline Demo Mode**
-  - Structured JSON recognition via the Gemini REST API (`gemini-3.5-flash-lite` default) with live `/v1beta/models` discovery, automatic ranking (top 4 shown with expand toggle, persisted locally), and `404`/`400` fallbacks.
+- **Multi-Provider Vision Engine + Offline Demo Mode**
+  - **Google Gemini** (`gemini-3.5-flash-lite` default), **OpenAI** (`gpt-4.1-mini` / `gpt-4.1` / `gpt-4o`), **OpenRouter** (Claude, Grok, GPT, Qwen-VL, Llama Vision, Gemini, and more via one key), **Groq** (ultra-low-latency Llama 4 Scout/Maverick), and **Custom OpenAI-Compatible Endpoints** (Ollama, LM Studio, vLLM, Fireworks, xAI — no API key required for local servers).
+  - Independent persisted API keys, live `/models` discovery with automatic vision filtering & ranking (top 4 shown with expand toggle), custom model ID entry, and structured JSON schema fallbacks.
   - **Inference Profiles**: **Accurate** (`1080p` live stream, up to `2048px` WebP crop, default vision resolution & reasoning) and **Fast** (`720p` live stream, up to `1024px` WebP crop, `MEDIA_RESOLUTION_MEDIUM`, minimal reasoning).
   - **Built-in Offline Demo Mode**: Works out of the box with no API key for testing the HUD, Garage, and regional pricing.
 - **Global Market Region & Currency (ISO 3166-1 & ISO 4217)**
@@ -46,7 +47,8 @@ CameraX (Preview + ImageAnalysis + ImageCapture)
    │           └─► ImagePreprocessor (upright WebP crops + best display JPEG)
    └─► Photo / Gallery Mode: ImagePreprocessor (EXIF upright + local vehicle crop)
          └─► VehicleRecognitionCoordinator
-               ├─► GeminiVehicleRecognitionEngine (multi-frame REST + strict JSON schema)
+               ├─► GeminiVehicleRecognitionEngine (Gemini REST + structured JSON)
+               ├─► OpenAiCompatibleRecognitionEngine (OpenAI / OpenRouter / Groq / Custom)
                └─► DemoVehicleRecognitionEngine (offline simulator)
                      └─► LiveReticleOverlay / VehicleHudCard / TargetReticleOverlay
                            └─► SightingRepository (Room DB) + SettingsRepository (DataStore)

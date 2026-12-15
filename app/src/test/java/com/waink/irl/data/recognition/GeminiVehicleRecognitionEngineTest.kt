@@ -1,7 +1,7 @@
 package com.waink.irl.data.recognition
 
-import com.waink.irl.data.preferences.GeminiModelSpec
 import com.waink.irl.data.preferences.LatencyProfile
+import com.waink.irl.data.preferences.VisionModelSpec
 import com.waink.irl.domain.model.MarketCurrency
 import com.waink.irl.domain.model.MarketRegion
 import com.waink.irl.domain.model.RarityTier
@@ -58,7 +58,7 @@ class GeminiVehicleRecognitionEngineTest {
             RecognitionRequest(
                 frame = CapturedFrame(byteArrayOf(1, 2, 3, 4), 1024, 768),
                 locale = locale,
-                model = GeminiModelSpec.FLASH_3_5_LITE,
+                model = VisionModelSpec.GEMINI_FLASH_3_5_LITE,
                 apiKey = "test-api-key",
                 latencyProfile = LatencyProfile.FAST
             )
@@ -127,7 +127,7 @@ class GeminiVehicleRecognitionEngineTest {
             RecognitionRequest(
                 frame = CapturedFrame(byteArrayOf(1, 2, 3, 4), 1024, 768),
                 locale = ValuationLocalePreference(MarketRegion.US, MarketCurrency.USD, true),
-                model = GeminiModelSpec.FLASH_3_5_LITE,
+                model = VisionModelSpec.GEMINI_FLASH_3_5_LITE,
                 apiKey = "test-api-key",
                 latencyProfile = LatencyProfile.ACCURATE
             )
@@ -189,7 +189,7 @@ class GeminiVehicleRecognitionEngineTest {
                     wasLocallyCropped = true
                 ),
                 locale = ValuationLocalePreference(MarketRegion.US, MarketCurrency.USD, true),
-                model = GeminiModelSpec.FLASH_3_5_LITE,
+                model = VisionModelSpec.GEMINI_FLASH_3_5_LITE,
                 apiKey = "test-api-key",
                 latencyProfile = LatencyProfile.ACCURATE
             )
@@ -225,7 +225,7 @@ class GeminiVehicleRecognitionEngineTest {
             RecognitionRequest(
                 frame = CapturedFrame(byteArrayOf(1, 2, 3), 512, 384),
                 locale = ValuationLocalePreference(),
-                model = GeminiModelSpec.FLASH_LATEST,
+                model = VisionModelSpec.GEMINI_FLASH_LATEST,
                 apiKey = "test-key",
                 latencyProfile = LatencyProfile.FAST
             )
@@ -319,7 +319,7 @@ class GeminiVehicleRecognitionEngineTest {
             RecognitionRequest(
                 frame = CapturedFrame(byteArrayOf(1, 2, 3), 320, 240),
                 locale = ValuationLocalePreference(),
-                model = GeminiModelSpec("old-model", "Old Model", ""),
+                model = VisionModelSpec("old-model", "Old Model", ""),
                 apiKey = "valid-key",
                 latencyProfile = LatencyProfile.ACCURATE
             )

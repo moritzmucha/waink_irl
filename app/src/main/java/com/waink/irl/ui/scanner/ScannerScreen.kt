@@ -868,7 +868,7 @@ private fun ScannerTopHudBar(
                     modifier = Modifier
                         .size(8.dp)
                         .background(
-                            if (provider == RecognitionProvider.GEMINI) HudColors.CashEmerald else HudColors.AmberGold,
+                            if (provider.isLiveCloud) HudColors.CashEmerald else HudColors.AmberGold,
                             RoundedCornerShape(2.dp)
                         )
                 )
@@ -888,7 +888,7 @@ private fun ScannerTopHudBar(
                 color = HudColors.GlassBackdrop,
                 border = BorderStroke(
                     0.8.dp,
-                    if (provider == RecognitionProvider.GEMINI) HudColors.CashEmerald.copy(alpha = 0.55f)
+                    if (provider.isLiveCloud) HudColors.CashEmerald.copy(alpha = 0.55f)
                     else HudColors.AmberGold.copy(alpha = 0.65f)
                 )
             ) {
@@ -903,16 +903,15 @@ private fun ScannerTopHudBar(
                                 .size(6.dp)
                                 .clip(CircleShape)
                                 .background(
-                                    (if (provider == RecognitionProvider.GEMINI) HudColors.CashEmerald else HudColors.AmberGold)
+                                    (if (provider.isLiveCloud) HudColors.CashEmerald else HudColors.AmberGold)
                                         .copy(alpha = liveDotAlpha)
                                 )
                         )
                     }
-                    val providerLabel = if (provider == RecognitionProvider.GEMINI) "GEMINI AI" else "DEMO MODE"
                     Text(
-                        text = if (captureMode == CaptureMode.LIVE) "LIVE • $providerLabel" else providerLabel,
+                        text = if (captureMode == CaptureMode.LIVE) "LIVE • ${provider.badgeLabel}" else provider.badgeLabel,
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (provider == RecognitionProvider.GEMINI) HudColors.CashEmerald else HudColors.AmberGold
+                        color = if (provider.isLiveCloud) HudColors.CashEmerald else HudColors.AmberGold
                     )
                 }
             }

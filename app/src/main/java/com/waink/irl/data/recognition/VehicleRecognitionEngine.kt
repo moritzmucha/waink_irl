@@ -1,7 +1,8 @@
 package com.waink.irl.data.recognition
 
-import com.waink.irl.data.preferences.GeminiModelSpec
+import com.waink.irl.data.preferences.AiProvider
 import com.waink.irl.data.preferences.LatencyProfile
+import com.waink.irl.data.preferences.VisionModelSpec
 import com.waink.irl.domain.model.NormalizedBoundingBox
 import com.waink.irl.domain.model.ValuationLocalePreference
 import com.waink.irl.domain.model.VehicleRecognitionResult
@@ -44,8 +45,10 @@ data class RecognitionRequest(
     val frame: CapturedFrame,
     val additionalFrames: List<CapturedFrame> = emptyList(),
     val locale: ValuationLocalePreference,
-    val model: GeminiModelSpec = GeminiModelSpec.FLASH_3_5_LITE,
+    val provider: AiProvider = AiProvider.GEMINI,
+    val model: VisionModelSpec = VisionModelSpec.GEMINI_FLASH_3_5_LITE,
     val apiKey: String = "",
+    val baseUrl: String = provider.defaultBaseUrl,
     val latencyProfile: LatencyProfile = LatencyProfile.ACCURATE
 ) {
     val allFrames: List<CapturedFrame>

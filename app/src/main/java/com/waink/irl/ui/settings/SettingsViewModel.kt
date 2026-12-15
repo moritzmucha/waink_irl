@@ -7,12 +7,13 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.waink.irl.WainkApplication
 import com.waink.irl.data.local.SightingRepository
+import com.waink.irl.data.preferences.AiProvider
 import com.waink.irl.data.preferences.AppSettings
 import com.waink.irl.data.preferences.CaptureMode
-import com.waink.irl.data.preferences.GeminiModelSpec
 import com.waink.irl.data.preferences.LatencyProfile
 import com.waink.irl.data.preferences.SettingsRepository
-import com.waink.irl.data.recognition.GeminiVehicleRecognitionEngine
+import com.waink.irl.data.preferences.VisionModelSpec
+import com.waink.irl.data.recognition.VehicleRecognitionCoordinator
 import com.waink.irl.domain.model.CurrencyConverter
 import com.waink.irl.domain.model.MarketCurrency
 import com.waink.irl.domain.model.MarketRegion
@@ -29,7 +30,7 @@ class SettingsViewModel(
     application: Application,
     private val settingsRepository: SettingsRepository,
     private val sightingRepository: SightingRepository,
-    private val geminiEngine: GeminiVehicleRecognitionEngine
+    private val coordinator: VehicleRecognitionCoordinator
 ) : AndroidViewModel(application) {
 
     val settings: StateFlow<AppSettings> = settingsRepository.settingsFlow.stateIn(
@@ -120,57 +121,119 @@ class SettingsViewModel(
         _pendingCurrencyConversion.value = null
     }
 
-    fun setGeminiApiKey(key: String) {
+    fun setSelectedProvider(provider: AiProvider) {
+        _modelsStatusMessage.value = null
         viewModelScope.launch {
-            settingsRepository.setGeminiApiKey(key)
-            if (key.trim().isNotEmpty()) {
-                refreshAvailableModelsInternal(key.trim())
+            settingsRepository.setSelectedProvider(provider)
+        }
+    }
+
+    fun saveProviderCredentials(
+        provider: AiProvider,
+        apiKey: String,
+        customBaseUrl: String? = null
+    ) {
+        viewModelScope.launch {
+            val trimmedKey = apiKey.trim()
+            val resolvedUrl = if (provider == AiProvider.CUSTOM) {
+                val cleanUrl = (customBaseUrl ?: settingsRepository.settingsFlow.first().customBaseUrl).trim()
+                settingsRepository.setCustomBaseUrl(cleanUrl)
+                cleanUrl
             } else {
-                settingsRepository.setCachedAvailableModels(emptyList())
+                provider.defaultBaseUrl
+            }
+            settingsRepository.setProviderApiKey(provider, trimmedKey)
+
+            val canFetch = if (provider.requiresApiKey) {
+                trimmedKey.isNotEmpty()
+            } else {
+                resolvedUrl.startsWith("http://") || resolvedUrl.startsWith("https://")
+            }
+
+            if (canFetch) {
+                refreshAvailableModelsInternal(provider, resolvedUrl, trimmedKey)
+            } else {
+                settingsRepository.setCachedAvailableModels(provider, emptyList())
                 _modelsStatusMessage.value = null
             }
         }
     }
 
-    fun refreshAvailableModels(apiKeyOverride: String? = null) {
+    fun refreshAvailableModels(
+        apiKeyOverride: String? = null,
+        customBaseUrlOverride: String? = null
+    ) {
         viewModelScope.launch {
-            val key = (apiKeyOverride ?: settingsRepository.settingsFlow.first().geminiApiKey).trim()
-            refreshAvailableModelsInternal(key)
+            val current = settingsRepository.settingsFlow.first()
+            val provider = current.selectedProvider
+            val key = (apiKeyOverride ?: current.activeApiKey).trim()
+            val baseUrl = if (provider == AiProvider.CUSTOM) {
+                (customBaseUrlOverride ?: current.customBaseUrl).trim()
+            } else {
+                provider.defaultBaseUrl
+            }
+            refreshAvailableModelsInternal(provider, baseUrl, key)
         }
     }
 
-    private suspend fun refreshAvailableModelsInternal(apiKey: String) {
-        if (apiKey.isEmpty()) {
-            _modelsStatusMessage.value = "Enter an API key first to fetch live models."
+    private suspend fun refreshAvailableModelsInternal(
+        provider: AiProvider,
+        baseUrl: String,
+        apiKey: String
+    ) {
+        if (provider.requiresApiKey && apiKey.isEmpty()) {
+            _modelsStatusMessage.value = "Enter a ${provider.displayName} API key first to fetch live models."
             return
         }
+        if (provider == AiProvider.CUSTOM && !baseUrl.startsWith("http://") && !baseUrl.startsWith("https://")) {
+            _modelsStatusMessage.value = "Enter a valid http:// or https:// Base URL first."
+            return
+        }
+
         _isLoadingModels.value = true
-        _modelsStatusMessage.value = "Fetching models for your API key..."
-        val result = geminiEngine.fetchAvailableModels(apiKey)
+        _modelsStatusMessage.value = "Fetching ${provider.shortLabel} models..."
+        val result = coordinator.fetchAvailableModels(provider, baseUrl, apiKey)
         _isLoadingModels.value = false
 
         result.onSuccess { liveModels ->
             if (liveModels.isEmpty()) {
-                _modelsStatusMessage.value = "No generateContent models returned; keeping defaults."
+                _modelsStatusMessage.value = "No vision models returned by ${provider.shortLabel}; keeping defaults."
                 return
             }
-            settingsRepository.setCachedAvailableModels(liveModels)
-            val currentModelId = settingsRepository.settingsFlow.first().geminiModel.modelId
+            settingsRepository.setCachedAvailableModels(provider, liveModels)
+            val currentModelId = settingsRepository.settingsFlow.first().activeModel.modelId
             if (liveModels.none { it.modelId == currentModelId }) {
                 val recommended = liveModels.first()
-                settingsRepository.setGeminiModel(recommended)
+                settingsRepository.setProviderModel(provider, recommended)
                 _modelsStatusMessage.value =
                     "Loaded ${liveModels.size} live models • Auto-selected ${recommended.modelId}"
             } else {
-                _modelsStatusMessage.value = "Loaded ${liveModels.size} live models from your API key."
+                _modelsStatusMessage.value = "Loaded ${liveModels.size} live models from ${provider.shortLabel}."
             }
         }.onFailure { err ->
             _modelsStatusMessage.value = err.message ?: "Could not fetch live models."
         }
     }
 
-    fun setGeminiModel(model: GeminiModelSpec) {
-        viewModelScope.launch { settingsRepository.setGeminiModel(model) }
+    fun setActiveModel(model: VisionModelSpec) {
+        viewModelScope.launch {
+            val provider = settingsRepository.settingsFlow.first().selectedProvider
+            settingsRepository.setProviderModel(provider, model)
+        }
+    }
+
+    fun setCustomModelId(modelId: String) {
+        val cleaned = modelId.trim()
+        if (cleaned.isEmpty()) return
+        viewModelScope.launch {
+            val provider = settingsRepository.settingsFlow.first().selectedProvider
+            val spec = VisionModelSpec(
+                modelId = cleaned,
+                displayName = cleaned,
+                description = "Custom ${provider.shortLabel} model ID"
+            )
+            settingsRepository.setProviderModel(provider, spec)
+        }
     }
 
     fun setDemoModeEnabled(enabled: Boolean) {
@@ -206,7 +269,7 @@ class SettingsViewModel(
                         application = application,
                         settingsRepository = container.settingsRepository,
                         sightingRepository = container.sightingRepository,
-                        geminiEngine = container.geminiEngine
+                        coordinator = container.recognitionCoordinator
                     ) as T
                 }
             }

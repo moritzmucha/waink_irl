@@ -743,7 +743,7 @@ fun ReappraiseConfirmDialog(
     val engineSummary = if (settings.effectiveProvider == RecognitionProvider.DEMO) {
         "Demo Mode"
     } else {
-        "${settings.geminiModel.displayName} • ${settings.latencyProfile.displayName}"
+        "${settings.selectedProvider.shortLabel}: ${settings.activeModel.displayName} • ${settings.latencyProfile.displayName}"
     }
 
     AlertDialog(
