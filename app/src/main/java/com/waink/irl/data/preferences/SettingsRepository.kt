@@ -340,6 +340,7 @@ data class AppSettings(
     val availableModels: List<VisionModelSpec> = VisionModelSpec.defaultPresets(AiProvider.GEMINI),
     val demoModeEnabled: Boolean = BuildConfig.DEFAULT_GEMINI_API_KEY.isBlank(),
     val autoLogSightings: Boolean = true,
+    val confirmBeforeDelete: Boolean = true,
     val cameraFlashMode: CameraFlashMode = CameraFlashMode.AUTO,
     val latencyProfile: LatencyProfile = LatencyProfile.ACCURATE,
     val captureMode: CaptureMode = CaptureMode.LIVE
@@ -378,6 +379,7 @@ class SettingsRepository(private val context: Context) {
         val CUSTOM_BASE_URL = stringPreferencesKey("custom_base_url")
         val DEMO_MODE_ENABLED = booleanPreferencesKey("demo_mode_enabled")
         val AUTO_LOG_SIGHTINGS = booleanPreferencesKey("auto_log_sightings")
+        val CONFIRM_BEFORE_DELETE = booleanPreferencesKey("confirm_before_delete")
         val CAMERA_FLASH_MODE = stringPreferencesKey("camera_flash_mode")
         val LATENCY_PROFILE = stringPreferencesKey("latency_profile")
         val CAPTURE_MODE = stringPreferencesKey("capture_mode")
@@ -454,6 +456,7 @@ class SettingsRepository(private val context: Context) {
                 availableModels = cachedModels,
                 demoModeEnabled = prefs[Keys.DEMO_MODE_ENABLED] ?: demoDefault,
                 autoLogSightings = prefs[Keys.AUTO_LOG_SIGHTINGS] ?: true,
+                confirmBeforeDelete = prefs[Keys.CONFIRM_BEFORE_DELETE] ?: true,
                 cameraFlashMode = CameraFlashMode.fromWire(prefs[Keys.CAMERA_FLASH_MODE]),
                 latencyProfile = LatencyProfile.fromWire(prefs[Keys.LATENCY_PROFILE]),
                 captureMode = CaptureMode.fromWire(prefs[Keys.CAPTURE_MODE])
@@ -543,6 +546,12 @@ class SettingsRepository(private val context: Context) {
     suspend fun setAutoLogSightings(enabled: Boolean) {
         context.settingsDataStore.edit { prefs ->
             prefs[Keys.AUTO_LOG_SIGHTINGS] = enabled
+        }
+    }
+
+    suspend fun setConfirmBeforeDelete(confirm: Boolean) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.CONFIRM_BEFORE_DELETE] = confirm
         }
     }
 

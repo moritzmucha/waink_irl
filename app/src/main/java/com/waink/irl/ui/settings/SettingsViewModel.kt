@@ -244,6 +244,10 @@ class SettingsViewModel(
         viewModelScope.launch { settingsRepository.setAutoLogSightings(enabled) }
     }
 
+    fun setConfirmBeforeDelete(confirm: Boolean) {
+        viewModelScope.launch { settingsRepository.setConfirmBeforeDelete(confirm) }
+    }
+
     fun setLatencyProfile(profile: LatencyProfile) {
         viewModelScope.launch { settingsRepository.setLatencyProfile(profile) }
     }

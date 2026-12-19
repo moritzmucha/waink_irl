@@ -656,6 +656,13 @@ fun SettingsScreen(
                         onCheckedChange = viewModel::setAutoLogSightings
                     )
 
+                    ToggleRow(
+                        title = "Confirm Before Deleting",
+                        subtitle = "Ask before moving sightings to the Bin (auto-deletes after 30 days).",
+                        checked = settings.confirmBeforeDelete,
+                        onCheckedChange = viewModel::setConfirmBeforeDelete
+                    )
+
                     OutlinedButton(
                         onClick = { confirmClearDialog = true },
                         enabled = sightingCount > 0,

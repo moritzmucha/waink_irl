@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.ceil
 
 class SightingRepository(
     private val dao: SightingDao
@@ -18,6 +19,12 @@ class SightingRepository(
     }
 
     val sightingCountFlow: Flow<Int> = dao.observeCount()
+
+    val binnedSightingsFlow: Flow<List<VehicleSighting>> = dao.observeBinned().map { entities ->
+        entities.map { it.toDomain() }
+    }
+
+    val binnedCountFlow: Flow<Int> = dao.observeBinnedCount()
 
     suspend fun logSighting(
         photoPath: String,
@@ -39,12 +46,14 @@ class SightingRepository(
         capturedAtEpochMs: Long,
         updatedResult: VehicleRecognitionResult
     ): VehicleSighting = withContext(Dispatchers.IO) {
-        val previousPhotoPath = dao.getById(existingId)?.photoPath
+        val existing = dao.getById(existingId)
+        val previousPhotoPath = existing?.photoPath
         val entity = SightingEntity.fromDomain(
             id = existingId,
             capturedAtEpochMs = capturedAtEpochMs,
             photoPath = photoPath,
-            result = updatedResult
+            result = updatedResult,
+            deletedAtEpochMs = existing?.deletedAtEpochMs
         )
         dao.insert(entity)
         if (previousPhotoPath != null && previousPhotoPath != photoPath) {
@@ -53,26 +62,55 @@ class SightingRepository(
         entity.toDomain()
     }
 
-    suspend fun deleteSighting(sighting: VehicleSighting) = withContext(Dispatchers.IO) {
+    /**
+     * Soft-deletes a sighting by moving it into the Bin (retaining its photo file for 30 days).
+     */
+    suspend fun moveToBin(
+        id: Long,
+        nowMs: Long = System.currentTimeMillis()
+    ) = withContext(Dispatchers.IO) {
+        dao.moveToBin(id = id, deletedAtEpochMs = nowMs)
+    }
+
+    /**
+     * Restores a binned sighting back into the active Garage log.
+     */
+    suspend fun restoreFromBin(id: Long) = withContext(Dispatchers.IO) {
+        dao.restoreFromBin(id)
+    }
+
+    /**
+     * Permanently deletes a single sighting from the database and removes its photo file.
+     */
+    suspend fun permanentlyDelete(sighting: VehicleSighting) = withContext(Dispatchers.IO) {
         dao.deleteById(sighting.id)
         runCatching { File(sighting.photoPath).takeIf { it.exists() }?.delete() }
     }
 
-    suspend fun deleteById(id: Long) = withContext(Dispatchers.IO) {
-        val existing = dao.getById(id)
-        dao.deleteById(id)
-        existing?.photoPath?.let { path ->
-            runCatching { File(path).takeIf { it.exists() }?.delete() }
+    /**
+     * Permanently removes all items currently in the Bin and deletes their photo files.
+     */
+    suspend fun emptyBin() = withContext(Dispatchers.IO) {
+        val binned = dao.getBinnedOnce()
+        dao.deleteAllBinned()
+        binned.forEach { entity ->
+            runCatching { File(entity.photoPath).takeIf { it.exists() }?.delete() }
         }
     }
 
     /**
-     * Deletes only the Garage database record without removing the underlying photo file yet
-     * (used when un-logging from an active ResultReady screen that is still displaying the photo;
-     * the unlogged file is cleaned up when the user closes the result screen).
+     * Permanently deletes any binned sightings older than [BIN_RETENTION_DAYS] (30 days) along
+     * with their photo files on disk. Returns the number of expired sightings purged.
      */
-    suspend fun deleteRecordOnlyById(id: Long) = withContext(Dispatchers.IO) {
-        dao.deleteById(id)
+    suspend fun purgeExpiredBin(nowMs: Long = System.currentTimeMillis()): Int = withContext(Dispatchers.IO) {
+        val cutoff = binExpirationCutoffMs(nowMs)
+        val expired = dao.getExpiredBinned(cutoff)
+        if (expired.isEmpty()) return@withContext 0
+        dao.deleteExpiredBinned(cutoff)
+        expired.forEach { entity ->
+            runCatching { File(entity.photoPath).takeIf { it.exists() }?.delete() }
+        }
+        expired.size
     }
 
     suspend fun convertAllCurrencies(
@@ -89,7 +127,8 @@ class SightingRepository(
                 id = converted.id,
                 capturedAtEpochMs = converted.capturedAtEpochMs,
                 photoPath = converted.photoPath,
-                result = converted.recognition
+                result = converted.recognition,
+                deletedAtEpochMs = sighting.deletedAtEpochMs
             )
         }
         dao.insertAll(convertedEntities)
@@ -100,6 +139,27 @@ class SightingRepository(
         dao.deleteAll()
         runCatching {
             sightingsDir.listFiles()?.forEach { it.delete() }
+        }
+    }
+
+    companion object {
+        const val BIN_RETENTION_DAYS: Int = 30
+        const val DAY_MS: Long = 24L * 60L * 60L * 1000L
+        const val BIN_RETENTION_MS: Long = BIN_RETENTION_DAYS * DAY_MS
+
+        fun binExpirationCutoffMs(nowMs: Long): Long = nowMs - BIN_RETENTION_MS
+
+        /**
+         * Returns the number of days remaining (`0..30`) before a binned sighting is automatically
+         * purged, rounding partial days upward so `"30d left"` displays right after deletion and
+         * `"1d left"` displays on the final day.
+         */
+        fun daysRemainingInBin(deletedAtEpochMs: Long, nowMs: Long): Int {
+            val remainingMs = (deletedAtEpochMs + BIN_RETENTION_MS) - nowMs
+            if (remainingMs <= 0L) return 0
+            return ceil(remainingMs.toDouble() / DAY_MS.toDouble())
+                .toInt()
+                .coerceIn(1, BIN_RETENTION_DAYS)
         }
     }
 }

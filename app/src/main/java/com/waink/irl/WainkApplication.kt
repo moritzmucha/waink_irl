@@ -10,6 +10,10 @@ import com.waink.irl.data.recognition.LocalVehicleDetector
 import com.waink.irl.data.recognition.LocalVehicleEmbedder
 import com.waink.irl.data.recognition.OpenAiCompatibleRecognitionEngine
 import com.waink.irl.data.recognition.VehicleRecognitionCoordinator
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 class AppContainer(application: Application) {
     private val database: WainkDatabase = WainkDatabase.getInstance(application)
@@ -30,8 +34,14 @@ class WainkApplication : Application() {
     lateinit var container: AppContainer
         private set
 
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+        // Automatically purge binned sightings older than 30 days on app launch
+        appScope.launch {
+            runCatching { container.sightingRepository.purgeExpiredBin() }
+        }
     }
 }

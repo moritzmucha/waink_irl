@@ -53,6 +53,7 @@ sealed interface ScannerPhase {
         val capturedAtEpochMs: Long,
         val recognition: VehicleRecognitionResult,
         val loggedSightingId: Long?,
+        val binnedSightingId: Long? = null,
         val isRevaluating: Boolean = false
     ) : ScannerPhase
 
@@ -1061,28 +1062,46 @@ class ScannerViewModel(
         val current = _phase.value as? ScannerPhase.ResultReady ?: return
         if (current.loggedSightingId != null || !current.recognition.isVehicleDetected) return
         viewModelScope.launch {
-            val saved = sightingRepository.logSighting(
-                photoPath = current.photoPath,
-                result = current.recognition,
-                capturedAtEpochMs = current.capturedAtEpochMs
-            )
-            _phase.value = current.copy(loggedSightingId = saved.id)
+            val existingBinnedId = current.binnedSightingId
+            if (existingBinnedId != null) {
+                sightingRepository.restoreFromBin(existingBinnedId)
+                _phase.value = current.copy(
+                    loggedSightingId = existingBinnedId,
+                    binnedSightingId = null
+                )
+            } else {
+                val saved = sightingRepository.logSighting(
+                    photoPath = current.photoPath,
+                    result = current.recognition,
+                    capturedAtEpochMs = current.capturedAtEpochMs
+                )
+                _phase.value = current.copy(loggedSightingId = saved.id)
+            }
         }
     }
 
-    fun deleteCurrentLoggedSighting() {
+    fun moveCurrentLoggedSightingToBin(disableConfirmation: Boolean = false) {
         val current = _phase.value as? ScannerPhase.ResultReady ?: return
         val id = current.loggedSightingId ?: return
         viewModelScope.launch {
-            sightingRepository.deleteRecordOnlyById(id)
-            _phase.value = current.copy(loggedSightingId = null)
+            if (disableConfirmation) {
+                settingsRepository.setConfirmBeforeDelete(false)
+            }
+            sightingRepository.moveToBin(id)
+            _phase.value = current.copy(
+                loggedSightingId = null,
+                binnedSightingId = id
+            )
         }
     }
 
     fun returnToCamera() {
         val current = _phase.value
-        // Clean up unlogged temp photo to avoid leaking storage
-        if (current is ScannerPhase.ResultReady && current.loggedSightingId == null) {
+        // Clean up unlogged temp photo only if it isn't saved in Garage or Bin
+        if (current is ScannerPhase.ResultReady &&
+            current.loggedSightingId == null &&
+            current.binnedSightingId == null
+        ) {
             runCatching { File(current.photoPath).takeIf { it.exists() }?.delete() }
         }
         resetLiveTracking()

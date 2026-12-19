@@ -60,6 +60,8 @@ import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -728,6 +730,68 @@ fun LiveReticleOverlay(
             }
         }
     }
+}
+
+/**
+ * Shared confirmation prompt guarding sighting deletion (moving to the 30-day Bin) across
+ * Scanner and Garage screens, with a persistent "Don't show again" option.
+ */
+@Composable
+fun MoveToBinConfirmDialog(
+    onConfirm: (dontShowAgain: Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var dontShowAgain by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = HudColors.SurfaceDark,
+        titleContentColor = HudColors.TextPrimary,
+        textContentColor = HudColors.TextSecondary,
+        title = { Text("Move to Bin?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    "This sighting will be moved to the Bin and automatically deleted after 30 days. " +
+                        "You can restore it anytime from the Bin in your Garage."
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { dontShowAgain = !dontShowAgain }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Checkbox(
+                        checked = dontShowAgain,
+                        onCheckedChange = { dontShowAgain = it },
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = HudColors.CashEmerald,
+                            uncheckedColor = HudColors.TextSecondary,
+                            checkmarkColor = HudColors.Obsidian
+                        )
+                    )
+                    Text(
+                        text = "Don't show again",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = HudColors.TextPrimary
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(dontShowAgain) }) {
+                Text("MOVE TO BIN", color = HudColors.AlertCrimson)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("CANCEL", color = HudColors.TextPrimary)
+            }
+        }
+    )
 }
 
 /**

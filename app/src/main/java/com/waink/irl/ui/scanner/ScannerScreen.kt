@@ -110,6 +110,7 @@ import com.waink.irl.ui.components.TargetReticleOverlay
 import com.waink.irl.ui.components.VehicleHudCard
 import com.waink.irl.ui.components.HudCloseButton
 import com.waink.irl.ui.components.MarketLocaleBottomSheet
+import com.waink.irl.ui.components.MoveToBinConfirmDialog
 import com.waink.irl.ui.components.ReappraiseConfirmDialog
 import com.waink.irl.ui.components.SwipeableHudCardContainer
 import com.waink.irl.ui.components.VehiclePhotoBackdrop
@@ -198,11 +199,13 @@ fun ScannerScreen(
     var lastNotifiedLiveZoom by remember { mutableFloatStateOf(1.0f) }
     var showLocaleSheet by remember { mutableStateOf(false) }
     var showReappraiseConfirm by remember { mutableStateOf(false) }
+    var showMoveToBinConfirm by remember { mutableStateOf(false) }
     var isResultCardCollapsed by remember { mutableStateOf(false) }
 
     LaunchedEffect(phase) {
         if (phase !is ScannerPhase.ResultReady) {
             isResultCardCollapsed = false
+            showMoveToBinConfirm = false
         }
     }
 
@@ -634,7 +637,13 @@ fun ScannerScreen(
                         onReappraiseClick = { showReappraiseConfirm = true },
                         onChangeMarketClick = { showLocaleSheet = true },
                         onLogManuallyClick = { viewModel.logCurrentSightingManually() },
-                        onDeleteLogClick = { viewModel.deleteCurrentLoggedSighting() },
+                        onDeleteLogClick = {
+                            if (settings.confirmBeforeDelete) {
+                                showMoveToBinConfirm = true
+                            } else {
+                                viewModel.moveCurrentLoggedSightingToBin()
+                            }
+                        },
                         onScanNextClick = { viewModel.returnToCamera() }
                     )
                 }
@@ -676,6 +685,16 @@ fun ScannerScreen(
                 viewModel.revaluateCurrentPhoto()
             },
             onDismiss = { showReappraiseConfirm = false }
+        )
+    }
+
+    if (showMoveToBinConfirm && phase is ScannerPhase.ResultReady) {
+        MoveToBinConfirmDialog(
+            onConfirm = { dontShowAgain ->
+                showMoveToBinConfirm = false
+                viewModel.moveCurrentLoggedSightingToBin(disableConfirmation = dontShowAgain)
+            },
+            onDismiss = { showMoveToBinConfirm = false }
         )
     }
 }

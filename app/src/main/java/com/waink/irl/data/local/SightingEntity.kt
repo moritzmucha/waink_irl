@@ -40,7 +40,8 @@ data class SightingEntity(
     val boxXmax: Int?,
     val latencyMs: Long,
     val provider: String,
-    val modelUsed: String
+    val modelUsed: String,
+    val deletedAtEpochMs: Long? = null
 ) {
     fun toDomain(): VehicleSighting {
         val box = if (boxYmin != null && boxXmin != null && boxYmax != null && boxXmax != null) {
@@ -55,6 +56,7 @@ data class SightingEntity(
             id = id,
             capturedAtEpochMs = capturedAtEpochMs,
             photoPath = photoPath,
+            deletedAtEpochMs = deletedAtEpochMs,
             recognition = VehicleRecognitionResult(
                 vehicleType = VehicleType.fromWire(vehicleType),
                 make = make,
@@ -87,7 +89,8 @@ data class SightingEntity(
             capturedAtEpochMs: Long,
             photoPath: String,
             result: VehicleRecognitionResult,
-            id: Long = 0L
+            id: Long = 0L,
+            deletedAtEpochMs: Long? = null
         ): SightingEntity {
             return SightingEntity(
                 id = id,
@@ -117,7 +120,8 @@ data class SightingEntity(
                 boxXmax = result.boundingBox?.xmax,
                 latencyMs = result.latencyMs,
                 provider = result.provider.name,
-                modelUsed = result.modelUsed
+                modelUsed = result.modelUsed,
+                deletedAtEpochMs = deletedAtEpochMs
             )
         }
     }

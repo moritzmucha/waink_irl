@@ -118,5 +118,6 @@ data class VehicleSighting(
     val id: Long = 0L,
     val capturedAtEpochMs: Long,
     val photoPath: String,
-    val recognition: VehicleRecognitionResult
+    val recognition: VehicleRecognitionResult,
+    val deletedAtEpochMs: Long? = null
 )

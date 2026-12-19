@@ -63,6 +63,18 @@ class GarageViewModel(
         initialValue = AppSettings()
     )
 
+    val binnedSightings: StateFlow<List<VehicleSighting>> = sightingRepository.binnedSightingsFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = emptyList()
+    )
+
+    init {
+        viewModelScope.launch {
+            runCatching { sightingRepository.purgeExpiredBin() }
+        }
+    }
+
     private val _filter = MutableStateFlow(GarageFilter.ALL)
     private val _searchQuery = MutableStateFlow("")
     private val _reappraisingSightingId = MutableStateFlow<Long?>(null)
@@ -142,9 +154,30 @@ class GarageViewModel(
         viewModelScope.launch { settingsRepository.setCoupledRegionCurrency(coupled) }
     }
 
-    fun deleteSighting(sighting: VehicleSighting) {
+    fun moveToBin(sighting: VehicleSighting, disableConfirmation: Boolean = false) {
         viewModelScope.launch {
-            sightingRepository.deleteSighting(sighting)
+            if (disableConfirmation) {
+                settingsRepository.setConfirmBeforeDelete(false)
+            }
+            sightingRepository.moveToBin(sighting.id)
+        }
+    }
+
+    fun restoreFromBin(sighting: VehicleSighting) {
+        viewModelScope.launch {
+            sightingRepository.restoreFromBin(sighting.id)
+        }
+    }
+
+    fun permanentlyDeleteFromBin(sighting: VehicleSighting) {
+        viewModelScope.launch {
+            sightingRepository.permanentlyDelete(sighting)
+        }
+    }
+
+    fun emptyBin() {
+        viewModelScope.launch {
+            sightingRepository.emptyBin()
         }
     }
 
