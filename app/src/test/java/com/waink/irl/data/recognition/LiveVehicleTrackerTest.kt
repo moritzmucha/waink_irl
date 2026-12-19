@@ -186,4 +186,97 @@ class LiveVehicleTrackerTest {
         assertNull(s2.activeTrackId)
         assertFalse(s2.isLocked)
     }
+
+    @Test
+    fun panningAcrossTwoVehicles_tracksEachSeparatelyAndNeverHijacksFirstTrack() {
+        val tracker = LiveVehicleTracker()
+
+        // Acquire & lock Car A in the center -> Track #1
+        tracker.update(listOf(det(300, 320, 650, 680)), nowMs = 0L)
+        val lockedA = tracker.update(listOf(det(300, 320, 650, 680)), nowMs = 300L)
+        assertTrue(lockedA.isLocked)
+        val trackAId = lockedA.activeTrackId!!
+
+        // Pan right: Car A glides left while Car B enters from the right
+        val frameBoth1 = tracker.update(
+            listOf(det(300, 180, 650, 520), det(300, 640, 650, 960)),
+            nowMs = 450L
+        )
+        assertEquals(trackAId, frameBoth1.activeTrackId)
+
+        val frameBoth2 = tracker.update(
+            listOf(det(300, 40, 650, 340), det(300, 440, 650, 780)),
+            nowMs = 600L
+        )
+        assertEquals(trackAId, frameBoth2.activeTrackId)
+
+        // Car A exits completely off the left edge; ONLY Car B remains in center.
+        // Because MOT tracked Car B separately, Car B must NOT hijack Track #1 or trigger Pass 2!
+        val onlyCarB = tracker.update(
+            listOf(det(300, 340, 650, 680)),
+            nowMs = 750L
+        )
+        assertTrue(onlyCarB.isLocked)
+        assertTrue(onlyCarB.isOccluded)
+        assertNull(onlyCarB.matchedDetection)
+        assertFalse(onlyCarB.captureNewAngleSample)
+        assertEquals(trackAId, onlyCarB.activeTrackId)
+
+        // Keeping Car B centered for >= 650ms (750 + 650 = 1400ms) triggers challenger takeover
+        // and unlocks Track #1 cleanly so Car B can acquire as its own track
+        val handoff = tracker.update(
+            listOf(det(300, 340, 650, 680)),
+            nowMs = 1_450L
+        )
+        assertFalse(handoff.isLocked)
+        assertEquals(trackAId, handoff.unlockedPreviousTrackId)
+        assertTrue(handoff.isAcquiring)
+    }
+
+    @Test
+    fun reattachmentAfterOcclusionGapOrLargeJump_flagsAppearanceVerification() {
+        val tracker = LiveVehicleTracker()
+
+        tracker.update(listOf(det(300, 320, 650, 680)), nowMs = 0L)
+        val locked = tracker.update(listOf(det(300, 320, 650, 680)), nowMs = 300L)
+        assertFalse(locked.requiresAppearanceVerification)
+
+        // Normal smooth frame (40ms later, small motion) -> no verification overhead needed
+        val smooth = tracker.update(listOf(det(304, 324, 654, 684)), nowMs = 340L)
+        assertFalse(smooth.requiresAppearanceVerification)
+
+        // Occlusion gap >= 150ms -> re-attachment flags on-demand appearance verification
+        tracker.update(emptyList(), nowMs = 450L)
+        val reattached = tracker.update(listOf(det(308, 328, 658, 688)), nowMs = 560L)
+        assertTrue(reattached.isLocked)
+        assertTrue(reattached.requiresAppearanceVerification)
+
+        // Single-frame large jump (e.g. fast whip-pan) -> also flags appearance verification
+        val jumped = tracker.update(listOf(det(310, 620, 660, 960)), nowMs = 600L)
+        assertTrue(jumped.isLocked)
+        assertTrue(jumped.requiresAppearanceVerification)
+    }
+
+    @Test
+    fun rejectActiveTrackAsDifferentVehicle_dropsOldTrackAndAcquiresNewCarWithoutLongCooldown() {
+        val tracker = LiveVehicleTracker()
+
+        tracker.update(listOf(det(300, 320, 650, 680)), nowMs = 0L)
+        val lockedA = tracker.update(listOf(det(300, 320, 650, 680)), nowMs = 300L)
+        val oldId = lockedA.activeTrackId!!
+
+        // Appearance gate says this crop is a different car -> split cleanly
+        val newCarBox = det(310, 330, 660, 690)
+        val droppedId = tracker.rejectActiveTrackAsDifferentVehicle(
+            replacementBox = newCarBox.normalizedVehicleBox,
+            nowMs = 600L
+        )
+        assertEquals(oldId, droppedId)
+
+        // Holding the new car for acquireHoldMs locks immediately onto a fresh track ID
+        val lockedB = tracker.update(listOf(newCarBox), nowMs = 900L)
+        assertTrue(lockedB.isLocked)
+        assertTrue(lockedB.triggerPass1)
+        assertNotEquals(oldId, lockedB.activeTrackId)
+    }
 }

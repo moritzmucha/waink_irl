@@ -19,23 +19,25 @@ data class TrackerStepResult(
     val isOccluded: Boolean,
     val triggerPass1: Boolean,
     val captureNewAngleSample: Boolean,
+    val requiresAppearanceVerification: Boolean = false,
     val unlockedPreviousTrackId: Long?,
     val frameMotionDelta: Float = 0f
 )
 
 /**
- * Shake-tolerant, class-agnostic spatial continuity tracker for live vehicle scanning.
+ * Shake-tolerant, class-agnostic Multi-Object Tracker (MOT) for live vehicle scanning.
  *
  * Key design properties:
+ * - **1-to-1 Multi-Object Tracking:** Tracks every visible vehicle simultaneously (`Track #1, #2, ...`)
+ *   using greedy best-pair spatial assignment so panning across parked or passing vehicles keeps
+ *   distinct IDs and prevents Car B from hijacking Car A's active track or Pass-2 refinement.
  * - **Class-agnostic matching:** Ignores COCO class label flicker (`car` <-> `truck` <-> `bus`)
  *   and maintains continuity by spatial IoU, velocity-predicted centroid proximity, and scale.
- * - **Solo-vehicle retention:** Never drops a tracked vehicle merely for drifting off-center
- *   when it is the only vehicle in the frame; only hands off when the vehicle actually exits
- *   the frame past the grace window or another vehicle holds the center crosshair.
- * - **Shake & in-flight scan protection:** Uses an extended occlusion grace window while Pass 1
- *   recognition is in flight so fast camera shake or transient blur won't abort an active scan.
- * - **Velocity-adaptive smoothing:** Strongly damps micro hand tremor when still, while tracking
- *   fast panning and moving vehicles responsively.
+ * - **On-demand appearance verification hook:** Flags [TrackerStepResult.requiresAppearanceVerification]
+ *   whenever an active track re-attaches after an occlusion gap or large single-frame jump so the
+ *   caller can verify visual identity with an on-device embedding model without per-frame overhead.
+ * - **Solo-vehicle retention & shake protection:** Preserves lock during heavy hand shake and
+ *   in-flight Pass 1 scans when only a single vehicle is present.
  */
 class LiveVehicleTracker(
     private val acquireHoldMs: Long = ACQUIRE_HOLD_MS,
@@ -47,16 +49,18 @@ class LiveVehicleTracker(
     private var nextTrackId: Long = 1L
     private var lastUnlockMs: Long = Long.MIN_VALUE
 
-    private var activeTrack: ActiveTrack? = null
-    private var acquiringCandidate: AcquiringCandidate? = null
+    private val tracks = LinkedHashMap<Long, TrackedVehicle>()
+    private var activeTrackId: Long? = null
 
-    private data class ActiveTrack(
+    private data class TrackedVehicle(
         val id: Long,
         var rawBox: NormalizedBoundingBox,
         var smoothedBox: NormalizedBoundingBox,
         var lastSeenMs: Long,
         var velocityXPerMs: Float = 0f,
         var velocityYPerMs: Float = 0f,
+        var centeredSinceMs: Long? = null,
+        var centeredFrameCount: Int = 0,
         var pass1Triggered: Boolean = false,
         var lastAngleSampleMs: Long = 0L,
         var lastAngleAspectRatio: Float = 1f,
@@ -65,17 +69,54 @@ class LiveVehicleTracker(
         var challengerSinceMs: Long? = null
     )
 
-    private data class AcquiringCandidate(
-        var box: NormalizedBoundingBox,
-        val firstSeenMs: Long,
-        var lastSeenMs: Long,
-        var frameCount: Int
+    private data class MatchCandidate(
+        val trackId: Long,
+        val detectionIndex: Int,
+        val score: Float
+    )
+
+    private data class MatchedTrackUpdate(
+        val detection: LocalCropSelection,
+        val gapMs: Long,
+        val motionDelta: Float
     )
 
     fun reset() {
-        activeTrack = null
-        acquiringCandidate = null
+        tracks.clear()
+        activeTrackId = null
         lastUnlockMs = Long.MIN_VALUE
+    }
+
+    /**
+     * Rejects the currently active track after an on-demand visual appearance check determines
+     * the matched vehicle is actually a different vehicle.
+     *
+     * Drops the old active track cleanly (returning its ID so the caller tears down its session
+     * without overwriting Car A) and seeds a fresh background track at [replacementBox] with no
+     * switch cooldown so the newly framed vehicle acquires smoothly.
+     */
+    fun rejectActiveTrackAsDifferentVehicle(
+        replacementBox: NormalizedBoundingBox?,
+        nowMs: Long
+    ): Long? {
+        val oldId = activeTrackId ?: return null
+        tracks.remove(oldId)
+        activeTrackId = null
+        lastUnlockMs = Long.MIN_VALUE
+
+        if (replacementBox != null) {
+            val newId = nextTrackId++
+            val inAcquireZone = isInsideAcquireZone(replacementBox)
+            tracks[newId] = TrackedVehicle(
+                id = newId,
+                rawBox = replacementBox,
+                smoothedBox = replacementBox,
+                lastSeenMs = nowMs,
+                centeredSinceMs = if (inAcquireZone) nowMs else null,
+                centeredFrameCount = if (inAcquireZone) 1 else 0
+            )
+        }
+        return oldId
     }
 
     fun update(
@@ -83,42 +124,158 @@ class LiveVehicleTracker(
         nowMs: Long,
         isScanInFlight: Boolean = false
     ): TrackerStepResult {
-        val currentTrack = activeTrack
-        if (currentTrack != null) {
-            return updateActiveTrack(currentTrack, detections, nowMs, isScanInFlight)
+        val matchedUpdates = associateDetectionsToTracks(detections, nowMs)
+
+        val currentActiveId = activeTrackId
+        if (currentActiveId != null) {
+            val active = tracks[currentActiveId]
+            if (active != null) {
+                return stepActiveTrack(active, matchedUpdates, nowMs, isScanInFlight)
+            }
+            activeTrackId = null
         }
-        return updateAcquiring(detections, nowMs)
+
+        return stepAcquiring(matchedUpdates, nowMs)
     }
 
-    private fun updateActiveTrack(
-        track: ActiveTrack,
+    /**
+     * Performs 1-to-1 greedy optimal matching between all live [tracks] and incoming [detections],
+     * updates matched tracks, creates background tracks for newly seen vehicles, and prunes stale
+     * non-active tracks.
+     */
+    private fun associateDetectionsToTracks(
         detections: List<LocalCropSelection>,
-        nowMs: Long,
-        isScanInFlight: Boolean
-    ): TrackerStepResult {
-        val dtMs = (nowMs - track.lastSeenMs).coerceIn(1L, 500L)
-        val predictedBox = predictBox(track, dtMs)
-        val matched = findBestSpatialMatch(track.rawBox, predictedBox, detections)
+        nowMs: Long
+    ): Map<Long, MatchedTrackUpdate> {
+        val isSolo = tracks.size == 1 && detections.size == 1
+        val candidates = ArrayList<MatchCandidate>()
 
-        if (matched != null) {
-            val box = matched.normalizedVehicleBox
+        for (track in tracks.values) {
+            val dtMs = (nowMs - track.lastSeenMs).coerceIn(1L, 500L)
+            val predictedBox = predictBox(track, dtMs)
+            for (detIdx in detections.indices) {
+                val box = detections[detIdx].normalizedVehicleBox
+                val matchesRef = isSpatiallyContinuous(track.rawBox, box, isSoloCandidate = isSolo)
+                val matchesPred = isSpatiallyContinuous(predictedBox, box, isSoloCandidate = isSolo)
+                if (!matchesRef && !matchesPred) continue
+
+                val iou = max(computeIoU(track.rawBox, box), computeIoU(predictedBox, box))
+                val dist = min(centroidDistance(track.rawBox, box), centroidDistance(predictedBox, box))
+                val score = iou * 2.0f - dist
+                candidates.add(MatchCandidate(track.id, detIdx, score))
+            }
+        }
+
+        candidates.sortByDescending { it.score }
+
+        val matchedUpdates = HashMap<Long, MatchedTrackUpdate>()
+        val usedTracks = HashSet<Long>()
+        val usedDetections = HashSet<Int>()
+
+        for (pair in candidates) {
+            if (pair.trackId in usedTracks || pair.detectionIndex in usedDetections) continue
+            val track = tracks[pair.trackId] ?: continue
+            val detection = detections[pair.detectionIndex]
+            val box = detection.normalizedVehicleBox
+            val gapMs = (nowMs - track.lastSeenMs).coerceAtLeast(0L)
+            val dtMs = gapMs.coerceIn(1L, 500L)
             val motionDelta = centroidDistance(track.rawBox, box)
+
             updateVelocity(track, box, dtMs)
             track.rawBox = box
             track.smoothedBox = adaptiveSmoothBox(track.smoothedBox, box)
             track.lastSeenMs = nowMs
+            updateCenteringState(track, box, nowMs)
 
-            // Only switch targets if a *different* vehicle holds the center while the locked
+            usedTracks.add(pair.trackId)
+            usedDetections.add(pair.detectionIndex)
+            matchedUpdates[pair.trackId] = MatchedTrackUpdate(
+                detection = detection,
+                gapMs = gapMs,
+                motionDelta = motionDelta
+            )
+        }
+
+        // Spawn fresh background tracks for detections not claimed by any existing track
+        for (detIdx in detections.indices) {
+            if (detIdx in usedDetections) continue
+            val detection = detections[detIdx]
+            val box = detection.normalizedVehicleBox
+            val newId = nextTrackId++
+            val inAcquire = isInsideAcquireZone(box)
+            val newTrack = TrackedVehicle(
+                id = newId,
+                rawBox = box,
+                smoothedBox = box,
+                lastSeenMs = nowMs,
+                centeredSinceMs = if (inAcquire) nowMs else null,
+                centeredFrameCount = if (inAcquire) 1 else 0
+            )
+            tracks[newId] = newTrack
+            matchedUpdates[newId] = MatchedTrackUpdate(
+                detection = detection,
+                gapMs = 0L,
+                motionDelta = 0f
+            )
+        }
+
+        // Prune expired background tracks; decay velocity on briefly missed background tracks
+        val iterator = tracks.entries.iterator()
+        while (iterator.hasNext()) {
+            val (id, track) = iterator.next()
+            if (id == activeTrackId) continue
+            if (id !in matchedUpdates) {
+                if (nowMs - track.lastSeenMs > BACKGROUND_TRACK_TTL_MS) {
+                    iterator.remove()
+                } else {
+                    track.velocityXPerMs *= 0.8f
+                    track.velocityYPerMs *= 0.8f
+                }
+            }
+        }
+
+        return matchedUpdates
+    }
+
+    private fun updateCenteringState(
+        track: TrackedVehicle,
+        box: NormalizedBoundingBox,
+        nowMs: Long
+    ) {
+        if (isInsideAcquireZone(box)) {
+            if (track.centeredSinceMs == null) {
+                track.centeredSinceMs = nowMs
+                track.centeredFrameCount = 1
+            } else {
+                track.centeredFrameCount += 1
+            }
+        } else {
+            track.centeredSinceMs = null
+            track.centeredFrameCount = 0
+        }
+    }
+
+    private fun stepActiveTrack(
+        track: TrackedVehicle,
+        matchedUpdates: Map<Long, MatchedTrackUpdate>,
+        nowMs: Long,
+        isScanInFlight: Boolean
+    ): TrackerStepResult {
+        val update = matchedUpdates[track.id]
+
+        if (update != null) {
+            val matched = update.detection
+            val box = matched.normalizedVehicleBox
+
+            // Only switch targets if a *different* tracked vehicle holds the center while the locked
             // vehicle has drifted off-center (and never interrupt an in-flight Pass 1 scan).
             val lockedInCenter = isInsideLockRetentionZone(box)
             if (!lockedInCenter && !isScanInFlight) {
-                val challenger = detections
-                    .filter { it !== matched }
-                    .firstOrNull { isInsideAcquireZone(it.normalizedVehicleBox) }
-                if (challenger != null) {
+                val hasChallenger = findBestCenteredOtherTrack(track.id, matchedUpdates) != null
+                if (hasChallenger) {
                     val since = track.challengerSinceMs ?: nowMs.also { track.challengerSinceMs = it }
                     if (nowMs - since >= challengerTakeoverMs) {
-                        return unlockTrack(track.id, nowMs, detections)
+                        return unlockActiveTrack(track.id, nowMs, matchedUpdates)
                     }
                 } else {
                     track.challengerSinceMs = null
@@ -151,6 +308,11 @@ class LiveVehicleTracker(
                 }
             }
 
+            val needsAppearanceCheck = track.pass1Triggered && !triggerPass1 && (
+                update.gapMs >= APPEARANCE_VERIFY_GAP_MS ||
+                    update.motionDelta >= LARGE_JUMP_VERIFY_DIST
+                )
+
             return TrackerStepResult(
                 activeTrackId = track.id,
                 smoothedBox = track.smoothedBox,
@@ -160,17 +322,30 @@ class LiveVehicleTracker(
                 isOccluded = false,
                 triggerPass1 = triggerPass1,
                 captureNewAngleSample = captureAngle,
+                requiresAppearanceVerification = needsAppearanceCheck,
                 unlockedPreviousTrackId = null,
-                frameMotionDelta = motionDelta
+                frameMotionDelta = update.motionDelta
             )
         }
 
-        // Temporarily missed detection (camera shake / motion blur / brief occlusion):
-        // hold lock cleanly through the grace window (extended while Pass 1 scan is in flight).
+        // Active track was not matched this frame (occluded, shook off-screen, or user panned away).
+        // If another vehicle is steadily holding the center crosshair (and Pass 1 isn't in flight),
+        // let it take over cleanly instead of stalling for the full occlusion grace window.
+        if (!isScanInFlight) {
+            val hasChallenger = findBestCenteredOtherTrack(track.id, matchedUpdates) != null
+            if (hasChallenger) {
+                val since = track.challengerSinceMs ?: nowMs.also { track.challengerSinceMs = it }
+                if (nowMs - since >= challengerTakeoverMs) {
+                    return unlockActiveTrack(track.id, nowMs, matchedUpdates)
+                }
+            } else {
+                track.challengerSinceMs = null
+            }
+        }
+
         val effectiveGraceMs = if (isScanInFlight) inFlightOcclusionGraceMs else occlusionGraceMs
         val missingForMs = nowMs - track.lastSeenMs
         if (missingForMs <= effectiveGraceMs) {
-            // Decay velocity gently while coasting through brief occlusion
             track.velocityXPerMs *= 0.8f
             track.velocityYPerMs *= 0.8f
             return TrackerStepResult(
@@ -182,134 +357,126 @@ class LiveVehicleTracker(
                 isOccluded = true,
                 triggerPass1 = false,
                 captureNewAngleSample = false,
+                requiresAppearanceVerification = false,
                 unlockedPreviousTrackId = null
             )
         }
 
-        return unlockTrack(track.id, nowMs, detections)
+        return unlockActiveTrack(track.id, nowMs, matchedUpdates)
     }
 
-    private fun unlockTrack(
+    private fun unlockActiveTrack(
         previousId: Long,
         nowMs: Long,
-        detections: List<LocalCropSelection>
+        matchedUpdates: Map<Long, MatchedTrackUpdate>
     ): TrackerStepResult {
-        activeTrack = null
-        acquiringCandidate = null
+        tracks.remove(previousId)
+        activeTrackId = null
         lastUnlockMs = nowMs
 
-        val centered = detections.firstOrNull { isInsideAcquireZone(it.normalizedVehicleBox) }
-        if (centered != null) {
-            acquiringCandidate = AcquiringCandidate(
-                box = centered.normalizedVehicleBox,
-                firstSeenMs = nowMs,
-                lastSeenMs = nowMs,
-                frameCount = 1
-            )
-        }
+        val nextCandidate = findBestCenteredTrack(matchedUpdates)
+        val nextDetection = nextCandidate?.let { matchedUpdates[it.id]?.detection }
 
         return TrackerStepResult(
             activeTrackId = null,
-            smoothedBox = centered?.normalizedVehicleBox,
-            matchedDetection = centered,
+            smoothedBox = nextCandidate?.smoothedBox,
+            matchedDetection = nextDetection,
             isLocked = false,
-            isAcquiring = centered != null,
+            isAcquiring = nextCandidate != null,
             isOccluded = false,
             triggerPass1 = false,
             captureNewAngleSample = false,
+            requiresAppearanceVerification = false,
             unlockedPreviousTrackId = previousId
         )
     }
 
-    private fun updateAcquiring(
-        detections: List<LocalCropSelection>,
+    private fun stepAcquiring(
+        matchedUpdates: Map<Long, MatchedTrackUpdate>,
         nowMs: Long
     ): TrackerStepResult {
-        val centered = detections.firstOrNull { isInsideAcquireZone(it.normalizedVehicleBox) }
-        if (centered == null) {
-            val prev = acquiringCandidate
-            if (prev != null && nowMs - prev.lastSeenMs > ACQUIRE_MISS_RESET_MS) {
-                acquiringCandidate = null
-            }
+        val candidate = findBestCenteredTrack(matchedUpdates)
+        if (candidate == null) {
+            val coasting = tracks.values
+                .filter { it.centeredSinceMs != null && (nowMs - it.lastSeenMs) <= BACKGROUND_TRACK_TTL_MS }
+                .minByOrNull { distanceToCrosshair(it.rawBox) }
             return TrackerStepResult(
                 activeTrackId = null,
-                smoothedBox = acquiringCandidate?.box,
+                smoothedBox = coasting?.smoothedBox,
                 matchedDetection = null,
                 isLocked = false,
-                isAcquiring = acquiringCandidate != null,
+                isAcquiring = coasting != null,
                 isOccluded = false,
                 triggerPass1 = false,
                 captureNewAngleSample = false,
+                requiresAppearanceVerification = false,
                 unlockedPreviousTrackId = null
             )
         }
 
-        val box = centered.normalizedVehicleBox
-        val existing = acquiringCandidate
-        val candidate = if (existing != null && isSpatiallyContinuous(existing.box, box, isSoloCandidate = detections.size == 1)) {
-            existing.box = adaptiveSmoothBox(existing.box, box)
-            existing.lastSeenMs = nowMs
-            existing.frameCount += 1
-            existing
-        } else {
-            AcquiringCandidate(
-                box = box,
-                firstSeenMs = nowMs,
-                lastSeenMs = nowMs,
-                frameCount = 1
-            ).also { acquiringCandidate = it }
+        val centeredSince = candidate.centeredSinceMs ?: nowMs.also {
+            candidate.centeredSinceMs = it
+            candidate.centeredFrameCount = max(1, candidate.centeredFrameCount)
         }
-
-        val heldLongEnough = (nowMs - candidate.firstSeenMs) >= acquireHoldMs && candidate.frameCount >= 2
+        val heldLongEnough = (nowMs - centeredSince) >= acquireHoldMs && candidate.centeredFrameCount >= 2
         val cooldownElapsed = lastUnlockMs == Long.MIN_VALUE || (nowMs - lastUnlockMs) >= switchCooldownMs
+        val detection = matchedUpdates[candidate.id]?.detection
 
         if (heldLongEnough && cooldownElapsed) {
-            val newId = nextTrackId++
-            val newTrack = ActiveTrack(
-                id = newId,
-                rawBox = box,
-                smoothedBox = candidate.box,
-                lastSeenMs = nowMs,
-                pass1Triggered = true
-            )
-            recordAngleAnchor(newTrack, box, nowMs)
-            activeTrack = newTrack
-            acquiringCandidate = null
+            activeTrackId = candidate.id
+            candidate.pass1Triggered = true
+            candidate.challengerSinceMs = null
+            recordAngleAnchor(candidate, candidate.rawBox, nowMs)
 
             return TrackerStepResult(
-                activeTrackId = newId,
-                smoothedBox = newTrack.smoothedBox,
-                matchedDetection = centered,
+                activeTrackId = candidate.id,
+                smoothedBox = candidate.smoothedBox,
+                matchedDetection = detection,
                 isLocked = true,
                 isAcquiring = false,
                 isOccluded = false,
                 triggerPass1 = true,
                 captureNewAngleSample = false,
+                requiresAppearanceVerification = false,
                 unlockedPreviousTrackId = null
             )
         }
 
         return TrackerStepResult(
             activeTrackId = null,
-            smoothedBox = candidate.box,
-            matchedDetection = centered,
+            smoothedBox = candidate.smoothedBox,
+            matchedDetection = detection,
             isLocked = false,
             isAcquiring = true,
             isOccluded = false,
             triggerPass1 = false,
             captureNewAngleSample = false,
+            requiresAppearanceVerification = false,
             unlockedPreviousTrackId = null
         )
     }
 
-    private fun recordAngleAnchor(track: ActiveTrack, box: NormalizedBoundingBox, nowMs: Long) {
+    private fun findBestCenteredTrack(
+        matchedUpdates: Map<Long, MatchedTrackUpdate>
+    ): TrackedVehicle? = tracks.values
+        .filter { it.id in matchedUpdates && isInsideAcquireZone(it.rawBox) }
+        .minByOrNull { distanceToCrosshair(it.rawBox) }
+
+    private fun findBestCenteredOtherTrack(
+        excludeTrackId: Long,
+        matchedUpdates: Map<Long, MatchedTrackUpdate>
+    ): TrackedVehicle? = tracks.values
+        .filter { it.id != excludeTrackId && it.id in matchedUpdates && isInsideAcquireZone(it.rawBox) }
+        .minByOrNull { distanceToCrosshair(it.rawBox) }
+
+    private fun recordAngleAnchor(track: TrackedVehicle, box: NormalizedBoundingBox, nowMs: Long) {
         track.lastAngleSampleMs = nowMs
         track.lastAngleAspectRatio = boxAspectRatio(box)
         track.lastAngleArea = boxAreaFraction(box)
         track.angleSamplesCaptured += 1
     }
 
-    private fun updateVelocity(track: ActiveTrack, newBox: NormalizedBoundingBox, dtMs: Long) {
+    private fun updateVelocity(track: TrackedVehicle, newBox: NormalizedBoundingBox, dtMs: Long) {
         val oldCx = (track.rawBox.xmin + track.rawBox.xmax) / 2f
         val oldCy = (track.rawBox.ymin + track.rawBox.ymax) / 2f
         val newCx = (newBox.xmin + newBox.xmax) / 2f
@@ -320,7 +487,7 @@ class LiveVehicleTracker(
         track.velocityYPerMs = track.velocityYPerMs * 0.55f + instVy * 0.45f
     }
 
-    private fun predictBox(track: ActiveTrack, dtMs: Long): NormalizedBoundingBox {
+    private fun predictBox(track: TrackedVehicle, dtMs: Long): NormalizedBoundingBox {
         val clampedDt = dtMs.coerceAtMost(220L)
         val dx = (track.velocityXPerMs * clampedDt).roundToInt()
         val dy = (track.velocityYPerMs * clampedDt).roundToInt()
@@ -334,32 +501,6 @@ class LiveVehicleTracker(
             ymax = (newYmin + h).coerceIn(0, 1000),
             xmax = (newXmin + w).coerceIn(0, 1000)
         )
-    }
-
-    private fun findBestSpatialMatch(
-        referenceBox: NormalizedBoundingBox,
-        predictedBox: NormalizedBoundingBox,
-        detections: List<LocalCropSelection>
-    ): LocalCropSelection? {
-        val isSolo = detections.size == 1
-        var bestMatch: LocalCropSelection? = null
-        var bestScore = Float.NEGATIVE_INFINITY
-
-        for (candidate in detections) {
-            val box = candidate.normalizedVehicleBox
-            val matchesRef = isSpatiallyContinuous(referenceBox, box, isSoloCandidate = isSolo)
-            val matchesPred = isSpatiallyContinuous(predictedBox, box, isSoloCandidate = isSolo)
-            if (!matchesRef && !matchesPred) continue
-
-            val iou = max(computeIoU(referenceBox, box), computeIoU(predictedBox, box))
-            val dist = min(centroidDistance(referenceBox, box), centroidDistance(predictedBox, box))
-            val similarity = iou * 2.0f - dist
-            if (similarity > bestScore) {
-                bestScore = similarity
-                bestMatch = candidate
-            }
-        }
-        return bestMatch
     }
 
     internal fun isSpatiallyContinuous(
@@ -450,8 +591,10 @@ class LiveVehicleTracker(
         const val SWITCH_COOLDOWN_MS: Long = 1_500L
         const val CHALLENGER_TAKEOVER_MS: Long = 650L
         const val MAX_ANGLE_SAMPLES: Int = 3
+        const val APPEARANCE_VERIFY_GAP_MS: Long = 150L
+        const val LARGE_JUMP_VERIFY_DIST: Float = 0.24f
 
-        private const val ACQUIRE_MISS_RESET_MS: Long = 450L
+        private const val BACKGROUND_TRACK_TTL_MS: Long = 450L
         private const val MIN_ANGLE_INTERVAL_MS: Long = 900L
         private const val FALLBACK_PAN_ANGLE_INTERVAL_MS: Long = 1_800L
         private const val ASPECT_SHIFT_THRESHOLD: Float = 0.16f

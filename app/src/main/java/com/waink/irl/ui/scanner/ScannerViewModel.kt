@@ -18,6 +18,7 @@ import com.waink.irl.data.recognition.FrameQualityScorer
 import com.waink.irl.data.recognition.ImagePreprocessor
 import com.waink.irl.data.recognition.LiveVehicleTracker
 import com.waink.irl.data.recognition.LocalVehicleDetector
+import com.waink.irl.data.recognition.LocalVehicleEmbedder
 import com.waink.irl.data.recognition.RecognitionOutcome
 import com.waink.irl.data.recognition.VehicleRecognitionCoordinator
 import com.waink.irl.domain.model.MarketCurrency
@@ -79,6 +80,7 @@ class ScannerViewModel(
     private val settingsRepository: SettingsRepository,
     private val sightingRepository: SightingRepository,
     private val localDetector: LocalVehicleDetector,
+    private val localEmbedder: LocalVehicleEmbedder,
     private val coordinator: VehicleRecognitionCoordinator
 ) : AndroidViewModel(application) {
 
@@ -112,10 +114,12 @@ class ScannerViewModel(
     private var livePhotoUpgradeJob: Job? = null
     private var lastProcessedFrameMs: Long = 0L
     private var isFreezingLiveTrack: Boolean = false
+    private var liveSessionGeneration: Long = 0L
 
     private data class LiveTrackSession(
         val trackId: Long,
         val startedAtEpochMs: Long = System.currentTimeMillis(),
+        var anchorEmbedding: FloatArray? = null,
         var bestBitmap: Bitmap? = null,
         var bestScore: Float = -1f,
         var bestNormalizedBox: NormalizedBoundingBox? = null,
@@ -132,8 +136,9 @@ class ScannerViewModel(
     )
 
     init {
-        // Warm on-device TFLite detector & DNS/TLS/HTTP2 pool as soon as the scanner starts
+        // Warm on-device TFLite detector, embedder & DNS/TLS/HTTP2 pool as soon as the scanner starts
         viewModelScope.launch { localDetector.warmUp() }
+        viewModelScope.launch { localEmbedder.warmUp() }
         viewModelScope.launch {
             val currentSettings = settingsRepository.settingsFlow.first()
             coordinator.warmUpIfNeeded(currentSettings)
@@ -163,94 +168,78 @@ class ScannerViewModel(
 
             val detections = localDetector.detectAllVehicles(uprightBitmap)
 
+            val capturedGeneration: Long
+            val step: com.waink.irl.data.recognition.TrackerStepResult
+            var anchorToVerify: FloatArray? = null
+            var verifyThreshold = LocalVehicleEmbedder.POST_OCCLUSION_SIMILARITY_THRESHOLD
+            var shouldComputeAnchor = false
+
+            synchronized(liveStateLock) {
+                if (_phase.value !is ScannerPhase.CameraReady || isFreezingLiveTrack) {
+                    return
+                }
+                capturedGeneration = liveSessionGeneration
+                val isScanInFlight = activeLiveSession?.pass1InFlight == true
+                step = liveTracker.update(detections, nowMs, isScanInFlight = isScanInFlight)
+
+                if (step.unlockedPreviousTrackId != null) {
+                    teardownActiveSessionLocked()
+                }
+
+                if (step.isLocked && step.activeTrackId != null && step.matchedDetection != null) {
+                    val existing = activeLiveSession?.takeIf { it.trackId == step.activeTrackId }
+                    if (step.triggerPass1 || existing?.anchorEmbedding == null) {
+                        shouldComputeAnchor = step.triggerPass1 || existing == null
+                    } else if (step.requiresAppearanceVerification || step.captureNewAngleSample) {
+                        anchorToVerify = existing.anchorEmbedding
+                        verifyThreshold = if (step.requiresAppearanceVerification) {
+                            LocalVehicleEmbedder.POST_OCCLUSION_SIMILARITY_THRESHOLD
+                        } else {
+                            LocalVehicleEmbedder.ANGLE_REFINEMENT_SIMILARITY_THRESHOLD
+                        }
+                    }
+                }
+            }
+
+            // On-demand MobileNetV3 visual embedding (only at Pass 1 anchor, post-occlusion/jump, or Pass 2 angle)
+            var computedEmbedding: FloatArray? = null
+            var appearanceMismatch = false
+            val matchedForEmbed = step.matchedDetection
+            if (matchedForEmbed != null && (shouldComputeAnchor || anchorToVerify != null)) {
+                computedEmbedding = localEmbedder.computeCropEmbedding(uprightBitmap, matchedForEmbed.cropRect)
+                val anchor = anchorToVerify
+                if (anchor != null && computedEmbedding != null) {
+                    appearanceMismatch = !LocalVehicleEmbedder.isSameVehicle(
+                        anchor = anchor,
+                        candidate = computedEmbedding,
+                        threshold = verifyThreshold
+                    )
+                }
+            }
+
             var pass1ToLaunch: Pair<Long, CapturedFrame>? = null
             var pass2ToLaunch: Pair<Long, List<CapturedFrame>>? = null
             var photoUpgradeToLaunch: Triple<Long, Bitmap, Float>? = null
             var nextUiState: LiveTrackingUiState
 
             synchronized(liveStateLock) {
-                if (_phase.value !is ScannerPhase.CameraReady || isFreezingLiveTrack) {
+                if (_phase.value !is ScannerPhase.CameraReady ||
+                    isFreezingLiveTrack ||
+                    liveSessionGeneration != capturedGeneration
+                ) {
                     return
                 }
-                val isScanInFlight = activeLiveSession?.pass1InFlight == true
-                val step = liveTracker.update(detections, nowMs, isScanInFlight = isScanInFlight)
-                val previewBox = step.smoothedBox?.let {
-                    rotateNormalizedBox(it, rotationToPreviewDegrees)
-                }
 
-                if (step.unlockedPreviousTrackId != null) {
-                    teardownActiveSessionLocked()
-                }
-
-                if (step.isLocked && step.activeTrackId != null) {
-                    val trackId = step.activeTrackId
-                    val session = activeLiveSession?.takeIf { it.trackId == trackId }
-                        ?: LiveTrackSession(trackId = trackId).also { activeLiveSession = it }
-
-                    val matched = step.matchedDetection
-                    if (matched != null) {
-                        val quality = FrameQualityScorer.scoreFrame(
-                            bitmap = uprightBitmap,
-                            selection = matched,
-                            frameMotionDelta = step.frameMotionDelta
-                        )
-                        if (session.bestBitmap == null || quality > session.bestScore * BEST_FRAME_IMPROVEMENT_FACTOR) {
-                            session.bestBitmap?.recycle()
-                            session.bestBitmap = uprightBitmap
-                            session.bestScore = quality
-                            session.bestNormalizedBox = matched.normalizedVehicleBox
-                            ownershipTransferred = true
-
-                            // Quietly upgrade saved Garage photo in-place if already auto-logged and sharper
-                            if (session.loggedSightingId != null &&
-                                quality > session.savedPhotoScore * LOGGED_PHOTO_UPGRADE_FACTOR
-                            ) {
-                                val copy = runCatching {
-                                    uprightBitmap.copy(Bitmap.Config.ARGB_8888, false)
-                                }.getOrNull()
-                                if (copy != null) {
-                                    photoUpgradeToLaunch = Triple(trackId, copy, quality)
-                                }
-                            }
-                        }
-
-                        if (step.triggerPass1 && !session.pass1InFlight && !session.pass1Completed) {
-                            val pass1Crop = ImagePreprocessor.encodeCropFromBitmap(
-                                uprightBitmap = uprightBitmap,
-                                selection = matched,
-                                latencyProfile = currentSettings.latencyProfile
-                            )
-                            session.angleCrops.add(pass1Crop)
-                            session.pass1InFlight = true
-                            pass1ToLaunch = trackId to pass1Crop
-                        } else if (step.captureNewAngleSample &&
-                            session.angleCrops.size < LiveVehicleTracker.MAX_ANGLE_SAMPLES
-                        ) {
-                            val angleCrop = ImagePreprocessor.encodeCropFromBitmap(
-                                uprightBitmap = uprightBitmap,
-                                selection = matched,
-                                latencyProfile = currentSettings.latencyProfile
-                            )
-                            session.angleCrops.add(angleCrop)
-                            if (session.pass1Completed && !session.pass2Triggered && session.angleCrops.size >= 2) {
-                                session.pass2Triggered = true
-                                session.pass2InFlight = true
-                                pass2ToLaunch = trackId to session.angleCrops.toList()
-                            }
-                        }
-                    }
-
-                    nextUiState = LiveTrackingUiState(
-                        trackId = trackId,
-                        previewBox = previewBox,
-                        previewFrameAspectRatio = previewFrameAspectRatio,
-                        isAcquiring = false,
-                        isScanningPass1 = session.pass1InFlight && session.recognition == null,
-                        isRefiningPass2 = session.pass2InFlight,
-                        recognition = session.recognition,
-                        loggedSightingId = session.loggedSightingId
+                if (appearanceMismatch && matchedForEmbed != null) {
+                    liveTracker.rejectActiveTrackAsDifferentVehicle(
+                        replacementBox = matchedForEmbed.normalizedVehicleBox,
+                        nowMs = nowMs
                     )
-                } else if (step.isAcquiring && previewBox != null) {
+                    teardownActiveSessionLocked()
+                    val previewBox = rotateNormalizedBox(
+                        matchedForEmbed.normalizedVehicleBox,
+                        rotationToPreviewDegrees
+                    )
                     nextUiState = LiveTrackingUiState(
                         trackId = null,
                         previewBox = previewBox,
@@ -258,7 +247,91 @@ class ScannerViewModel(
                         isAcquiring = true
                     )
                 } else {
-                    nextUiState = LiveTrackingUiState()
+                    val previewBox = step.smoothedBox?.let {
+                        rotateNormalizedBox(it, rotationToPreviewDegrees)
+                    }
+
+                    if (step.isLocked && step.activeTrackId != null) {
+                        val trackId = step.activeTrackId
+                        val session = activeLiveSession?.takeIf { it.trackId == trackId }
+                            ?: LiveTrackSession(trackId = trackId).also { activeLiveSession = it }
+                        if (session.anchorEmbedding == null && computedEmbedding != null) {
+                            session.anchorEmbedding = computedEmbedding
+                        }
+
+                        val matched = step.matchedDetection
+                        if (matched != null) {
+                            val quality = FrameQualityScorer.scoreFrame(
+                                bitmap = uprightBitmap,
+                                selection = matched,
+                                frameMotionDelta = step.frameMotionDelta
+                            )
+                            if (session.bestBitmap == null || quality > session.bestScore * BEST_FRAME_IMPROVEMENT_FACTOR) {
+                                session.bestBitmap?.recycle()
+                                session.bestBitmap = uprightBitmap
+                                session.bestScore = quality
+                                session.bestNormalizedBox = matched.normalizedVehicleBox
+                                ownershipTransferred = true
+
+                                // Quietly upgrade saved Garage photo in-place if already auto-logged and sharper
+                                if (session.loggedSightingId != null &&
+                                    quality > session.savedPhotoScore * LOGGED_PHOTO_UPGRADE_FACTOR
+                                ) {
+                                    val copy = runCatching {
+                                        uprightBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                                    }.getOrNull()
+                                    if (copy != null) {
+                                        photoUpgradeToLaunch = Triple(trackId, copy, quality)
+                                    }
+                                }
+                            }
+
+                            if (step.triggerPass1 && !session.pass1InFlight && !session.pass1Completed) {
+                                val pass1Crop = ImagePreprocessor.encodeCropFromBitmap(
+                                    uprightBitmap = uprightBitmap,
+                                    selection = matched,
+                                    latencyProfile = currentSettings.latencyProfile
+                                )
+                                session.angleCrops.add(pass1Crop)
+                                session.pass1InFlight = true
+                                pass1ToLaunch = trackId to pass1Crop
+                            } else if (step.captureNewAngleSample &&
+                                session.angleCrops.size < LiveVehicleTracker.MAX_ANGLE_SAMPLES
+                            ) {
+                                val angleCrop = ImagePreprocessor.encodeCropFromBitmap(
+                                    uprightBitmap = uprightBitmap,
+                                    selection = matched,
+                                    latencyProfile = currentSettings.latencyProfile
+                                )
+                                session.angleCrops.add(angleCrop)
+                                if (session.pass1Completed && !session.pass2Triggered && session.angleCrops.size >= 2) {
+                                    session.pass2Triggered = true
+                                    session.pass2InFlight = true
+                                    pass2ToLaunch = trackId to session.angleCrops.toList()
+                                }
+                            }
+                        }
+
+                        nextUiState = LiveTrackingUiState(
+                            trackId = trackId,
+                            previewBox = previewBox,
+                            previewFrameAspectRatio = previewFrameAspectRatio,
+                            isAcquiring = false,
+                            isScanningPass1 = session.pass1InFlight && session.recognition == null,
+                            isRefiningPass2 = session.pass2InFlight,
+                            recognition = session.recognition,
+                            loggedSightingId = session.loggedSightingId
+                        )
+                    } else if (step.isAcquiring && previewBox != null) {
+                        nextUiState = LiveTrackingUiState(
+                            trackId = null,
+                            previewBox = previewBox,
+                            previewFrameAspectRatio = previewFrameAspectRatio,
+                            isAcquiring = true
+                        )
+                    } else {
+                        nextUiState = LiveTrackingUiState()
+                    }
                 }
             }
 
@@ -296,6 +369,7 @@ class ScannerViewModel(
                     (bitmapCopy != null && session.bestScore > session.savedPhotoScore * 1.02f)
                 val detached = session.copy(bestBitmap = null)
                 // Tear down live tracking cleanly before transitioning to ResultReady
+                liveSessionGeneration += 1L
                 isFreezingLiveTrack = true
                 livePass2Job?.cancel()
                 livePass2Job = null
@@ -407,6 +481,7 @@ class ScannerViewModel(
 
     fun resetLiveTracking() {
         synchronized(liveStateLock) {
+            liveSessionGeneration += 1L
             isFreezingLiveTrack = false
             teardownActiveSessionLocked()
             liveTracker.reset()
@@ -988,6 +1063,7 @@ class ScannerViewModel(
                         settingsRepository = container.settingsRepository,
                         sightingRepository = container.sightingRepository,
                         localDetector = container.localVehicleDetector,
+                        localEmbedder = container.localVehicleEmbedder,
                         coordinator = container.recognitionCoordinator
                     ) as T
                 }
