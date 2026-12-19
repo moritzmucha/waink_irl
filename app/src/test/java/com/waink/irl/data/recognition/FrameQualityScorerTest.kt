@@ -65,4 +65,54 @@ class FrameQualityScorerTest {
         assertTrue(idealScore > clippedScore)
         assertTrue(idealScore > tinyScore)
     }
+
+    @Test
+    fun compositeScore_sharpZoomedFrameOutscoresDistantCrop() {
+        val distant1xRes = FrameQualityScorer.scoreResolution(CropRect(400, 300, 180, 120))
+        val zoomed2xRes = FrameQualityScorer.scoreResolution(CropRect(200, 150, 640, 440))
+        assertTrue("Expected zoomed resolution ($zoomed2xRes) > distant ($distant1xRes)", zoomed2xRes > distant1xRes + 0.25f)
+
+        val distant1x = FrameQualityScorer.compositeScore(
+            sharpness = 0.70f,
+            framing = 0.62f,
+            detectorScore = 0.80f,
+            resolutionScore = distant1xRes
+        )
+        val sharpZoomed2x = FrameQualityScorer.compositeScore(
+            sharpness = 0.62f,
+            framing = 0.88f,
+            detectorScore = 0.88f,
+            resolutionScore = zoomed2xRes
+        )
+
+        // Sharp zoomed frame must beat distant 1× crop by more than the Garage upgrade threshold (1.06×)
+        assertTrue(
+            "Expected sharp zoomed ($sharpZoomed2x) > distant 1× * 1.06 (${distant1x * 1.06f})",
+            sharpZoomed2x > distant1x * 1.06f
+        )
+    }
+
+    @Test
+    fun compositeScore_blurryZoomedFrameNeverBeatsSharpDistantCrop() {
+        val distant1xRes = FrameQualityScorer.scoreResolution(CropRect(400, 300, 180, 120))
+        val zoomed5xRes = FrameQualityScorer.scoreResolution(CropRect(100, 100, 820, 560))
+
+        val sharpDistant1x = FrameQualityScorer.compositeScore(
+            sharpness = 0.68f,
+            framing = 0.55f,
+            detectorScore = 0.78f,
+            resolutionScore = distant1xRes
+        )
+        val outOfFocusZoomed = FrameQualityScorer.compositeScore(
+            sharpness = 0.14f,
+            framing = 0.96f,
+            detectorScore = 0.90f,
+            resolutionScore = zoomed5xRes
+        )
+
+        assertTrue(
+            "Expected sharp 1× ($sharpDistant1x) > blurry zoomed ($outOfFocusZoomed)",
+            sharpDistant1x > outOfFocusZoomed + 0.15f
+        )
+    }
 }

@@ -127,6 +127,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 @Composable
 fun ScannerScreen(
@@ -193,6 +195,7 @@ fun ScannerScreen(
     var boundCameraId by remember { mutableStateOf<String?>(null) }
     var virtualZoom by remember { mutableFloatStateOf(1.0f) }
     var targetNativeZoom by remember { mutableFloatStateOf(1.0f) }
+    var lastNotifiedLiveZoom by remember { mutableFloatStateOf(1.0f) }
     var showLocaleSheet by remember { mutableStateOf(false) }
     var showReappraiseConfirm by remember { mutableStateOf(false) }
     var isResultCardCollapsed by remember { mutableStateOf(false) }
@@ -240,15 +243,21 @@ fun ScannerScreen(
     }
 
     fun selectLens(lens: CameraLensOption) {
+        val changed = lens.id != activeLens.id || abs(virtualZoom - lens.virtualZoomFactor) >= 0.15f
         activeLens = lens
         virtualZoom = lens.virtualZoomFactor
         targetNativeZoom = lens.targetNativeZoomRatio
+        lastNotifiedLiveZoom = lens.virtualZoomFactor
         applyCameraBindingIfNeeded(lens.cameraId)
+        if (changed) {
+            viewModel.onLensOrZoomChanged()
+        }
     }
 
     val latestZoomSystem by rememberUpdatedState(zoomSystem)
     val latestActiveLens by rememberUpdatedState(activeLens)
     val latestVirtualZoom by rememberUpdatedState(virtualZoom)
+    val latestNotifiedLiveZoom by rememberUpdatedState(lastNotifiedLiveZoom)
     val latestBoundCameraId by rememberUpdatedState(boundCameraId)
     val latestPhase by rememberUpdatedState(phase)
     val latestCaptureMode by rememberUpdatedState(settings.captureMode)
@@ -377,6 +386,7 @@ fun ScannerScreen(
                                 activeLens = def
                                 virtualZoom = def.virtualZoomFactor
                                 targetNativeZoom = def.targetNativeZoomRatio
+                                lastNotifiedLiveZoom = def.virtualZoomFactor
                             }
                         },
                         onCameraBound = { camera, capture, meteringFactory ->
@@ -405,10 +415,19 @@ fun ScannerScreen(
                                     targetNativeZoom = resolved.nativeZoomRatio
 
                                     val effectiveCurrentId = latestBoundCameraId ?: system.primaryCameraId
-                                    if (resolved.cameraIdToBind != effectiveCurrentId) {
+                                    val cameraSwitched = resolved.cameraIdToBind != effectiveCurrentId
+                                    if (cameraSwitched) {
                                         boundCameraId = resolved.cameraIdToBind
                                     } else {
                                         boundCamera?.cameraControl?.setZoomRatio(resolved.nativeZoomRatio)
+                                    }
+
+                                    val prevNotified = latestNotifiedLiveZoom.coerceAtLeast(0.1f)
+                                    val zoomShiftRatio = max(resolved.displayVirtualZoom, prevNotified) /
+                                        min(resolved.displayVirtualZoom, prevNotified).coerceAtLeast(0.1f)
+                                    if (cameraSwitched || zoomShiftRatio >= 1.30f) {
+                                        lastNotifiedLiveZoom = resolved.displayVirtualZoom
+                                        viewModel.onLensOrZoomChanged()
                                     }
                                 }
                             }

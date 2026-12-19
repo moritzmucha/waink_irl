@@ -9,17 +9,19 @@ import kotlin.math.sqrt
 
 /**
  * Lightweight (~1-2ms) on-device frame quality scorer combining:
- * 1. **Sharpness** (Laplacian variance over a subsampled luma grid inside the vehicle crop,
- *    mapped through a smooth non-saturating curve `v / (v + K)` so motion-blurred, soft,
- *    and razor-sharp frames remain clearly separated).
+ * 1. **Sharpness × Optical Resolution** (RMS Laplacian edge sharpness inside the vehicle crop,
+ *    scaled by crop pixel detail so an in-focus optically zoomed frame naturally beats a distant
+ *    1× crop, while an out-of-focus zoomed frame still loses on sharpness and preserves a crisp 1× shot).
  * 2. **Stability** (penalizes frames captured during fast camera shake / panning).
- * 3. **Framing** (penalizes edge-clipped vehicles, rewards centeredness and balanced fill).
+ * 3. **Framing** (penalizes edge-clipped vehicles, rewards centeredness and balanced fill, gated by focus).
  * 4. **Detector confidence**.
  */
 object FrameQualityScorer {
 
     private const val SAMPLE_GRID_MAX = 96
     private const val SHARPNESS_STDDEV_HALF_SATURATION = 80f
+    private const val RESOLUTION_GEOMETRIC_EDGE_HALF_SAT_PX = 240f
+    private const val FOCUS_GATE_SHARPNESS_KNEE = 0.35f
 
     fun scoreFrame(
         bitmap: Bitmap,
@@ -27,26 +29,49 @@ object FrameQualityScorer {
         frameMotionDelta: Float = 0f
     ): Float {
         val sharpness = computeCropSharpness(bitmap, selection.cropRect)
+        val resolution = scoreResolution(selection.cropRect)
         val framing = scoreFraming(selection.normalizedVehicleBox)
         return compositeScore(
             sharpness = sharpness,
             framing = framing,
             detectorScore = selection.score,
-            frameMotionDelta = frameMotionDelta
+            frameMotionDelta = frameMotionDelta,
+            resolutionScore = resolution
         )
+    }
+
+    /**
+     * Scores real optical pixel detail inside [cropRect] in `[0f, 1f)` using geometric mean edge
+     * length (`sqrt(width * height)`) so closer or optically zoomed-in crops rank higher than tiny
+     * distant crops without overflowing.
+     */
+    fun scoreResolution(cropRect: CropRect): Float {
+        val w = cropRect.width.coerceAtLeast(0).toDouble()
+        val h = cropRect.height.coerceAtLeast(0).toDouble()
+        if (w <= 0.0 || h <= 0.0) return 0f
+        val geometricEdge = sqrt(w * h).toFloat()
+        return (geometricEdge / (geometricEdge + RESOLUTION_GEOMETRIC_EDGE_HALF_SAT_PX))
+            .coerceIn(0f, 1f)
     }
 
     fun compositeScore(
         sharpness: Float,
         framing: Float,
         detectorScore: Float,
-        frameMotionDelta: Float = 0f
+        frameMotionDelta: Float = 0f,
+        resolutionScore: Float = 0.50f
     ): Float {
         val s = sharpness.coerceIn(0f, 1f)
         val f = framing.coerceIn(0f, 1f)
         val d = detectorScore.coerceIn(0f, 1f)
+        val r = resolutionScore.coerceIn(0f, 1f)
         val stabilityFactor = (1f - (frameMotionDelta.coerceAtLeast(0f) / 0.18f)).coerceIn(0.25f, 1f)
-        val raw = (0.65f * s) + (0.25f * f) + (0.10f * d)
+
+        // Resolution only boosts score proportionally to actual sharpness, and framing is gated
+        // when sharpness is very low so an out-of-focus telephoto frame never beats a sharp 1× frame.
+        val sharpDetail = s * (0.55f + 0.45f * r)
+        val focusGate = 0.30f + 0.70f * (s / FOCUS_GATE_SHARPNESS_KNEE).coerceIn(0f, 1f)
+        val raw = (0.72f * sharpDetail) + (0.20f * f * focusGate) + (0.08f * d)
         return (raw * stabilityFactor).coerceIn(0f, 1f)
     }
 

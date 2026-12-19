@@ -20,6 +20,7 @@ data class TrackerStepResult(
     val triggerPass1: Boolean,
     val captureNewAngleSample: Boolean,
     val requiresAppearanceVerification: Boolean = false,
+    val isLensSettling: Boolean = false,
     val unlockedPreviousTrackId: Long?,
     val frameMotionDelta: Float = 0f
 )
@@ -63,11 +64,14 @@ class LiveVehicleTracker(
     private val inFlightOcclusionGraceMs: Long = IN_FLIGHT_OCCLUSION_GRACE_MS,
     private val switchCooldownMs: Long = SWITCH_COOLDOWN_MS,
     private val cancelCooldownMs: Long = CANCEL_COOLDOWN_MS,
+    private val lensSettleMs: Long = LENS_SETTLE_MS,
     private val challengerTakeoverMs: Long = CHALLENGER_TAKEOVER_MS
 ) {
     private var nextTrackId: Long = 1L
     private var cooldownUntilMs: Long = Long.MIN_VALUE
     private var isCancelCooldown: Boolean = false
+    private var lensSettleUntilMs: Long = Long.MIN_VALUE
+    private var pendingLensReattach: Boolean = false
 
     private val tracks = LinkedHashMap<Long, TrackedVehicle>()
     private var activeTrackId: Long? = null
@@ -107,6 +111,39 @@ class LiveVehicleTracker(
         activeTrackId = null
         cooldownUntilMs = Long.MIN_VALUE
         isCancelCooldown = false
+        lensSettleUntilMs = Long.MIN_VALUE
+        pendingLensReattach = false
+    }
+
+    /**
+     * Signals a physical lens switch or significant (`>= 30%`) pinch-zoom shift:
+     * - Pauses new Pass-1 launches, angle sampling, and frame capture for [lensSettleMs] (~300 ms)
+     *   while optics and autofocus settle.
+     * - Preserves any already-locked track (never discarding a completed 1× result in case the
+     *   new lens fails to focus), and arms scale-tolerant re-attachment + visual appearance
+     *   verification on the first settled frame.
+     * - If [resetUnfinishedPass1] is true (caller cancelled an in-flight 1× Pass 1 that hadn't
+     *   produced a result yet), resets the active track's Pass-1 flag so a clean Pass 1 fires at
+     *   the new lens once settled.
+     */
+    fun notifyLensOrZoomChanged(nowMs: Long, resetUnfinishedPass1: Boolean = false) {
+        lensSettleUntilMs = nowMs + lensSettleMs
+        val currentActiveId = activeTrackId
+        val currentActive = currentActiveId?.let { tracks[it] }
+        if (currentActive != null) {
+            // Drop background tracks from the previous lens FOV so they cannot steal the active
+            // vehicle after an optical zoom scale jump, while preserving the active track itself.
+            tracks.entries.removeAll { it.key != currentActiveId }
+            pendingLensReattach = true
+            currentActive.challengerSinceMs = null
+            if (resetUnfinishedPass1) {
+                currentActive.pass1Triggered = false
+                currentActive.angleSamplesCaptured = 0
+            }
+        } else {
+            tracks.clear()
+            pendingLensReattach = false
+        }
     }
 
     /**
@@ -127,6 +164,7 @@ class LiveVehicleTracker(
         }
         cooldownUntilMs = nowMs + cancelCooldownMs
         isCancelCooldown = true
+        pendingLensReattach = false
         return previousId
     }
 
@@ -158,6 +196,7 @@ class LiveVehicleTracker(
         activeTrackId = hit.id
         cooldownUntilMs = Long.MIN_VALUE
         isCancelCooldown = false
+        pendingLensReattach = false
         hit.pass1Triggered = false
         hit.angleSamplesCaptured = 0
         hit.challengerSinceMs = null
@@ -187,6 +226,7 @@ class LiveVehicleTracker(
         activeTrackId = null
         cooldownUntilMs = Long.MIN_VALUE
         isCancelCooldown = false
+        pendingLensReattach = false
 
         if (replacementBox != null) {
             val newId = nextTrackId++
@@ -208,6 +248,42 @@ class LiveVehicleTracker(
         nowMs: Long,
         isScanInFlight: Boolean = false
     ): TrackerStepResult {
+        if (lensSettleUntilMs != Long.MIN_VALUE && nowMs < lensSettleUntilMs) {
+            val active = activeTrackId?.let { tracks[it] }
+            return if (active != null) {
+                // Keep active lock & 1× result intact during optics/AF settle without spawning
+                // mid-transition tracks or triggering Pass 1/Pass 2 on blurry frames.
+                active.lastSeenMs = nowMs
+                TrackerStepResult(
+                    activeTrackId = active.id,
+                    smoothedBox = active.smoothedBox,
+                    matchedDetection = null,
+                    isLocked = true,
+                    isAcquiring = false,
+                    isOccluded = false,
+                    triggerPass1 = false,
+                    captureNewAngleSample = false,
+                    requiresAppearanceVerification = false,
+                    isLensSettling = true,
+                    unlockedPreviousTrackId = null
+                )
+            } else {
+                TrackerStepResult(
+                    activeTrackId = null,
+                    smoothedBox = null,
+                    matchedDetection = null,
+                    isLocked = false,
+                    isAcquiring = false,
+                    isOccluded = false,
+                    triggerPass1 = false,
+                    captureNewAngleSample = false,
+                    requiresAppearanceVerification = false,
+                    isLensSettling = true,
+                    unlockedPreviousTrackId = null
+                )
+            }
+        }
+
         val matchedUpdates = associateDetectionsToTracks(detections, nowMs)
 
         val currentActiveId = activeTrackId
@@ -237,11 +313,16 @@ class LiveVehicleTracker(
         for (track in tracks.values) {
             val dtMs = (nowMs - track.lastSeenMs).coerceIn(1L, 500L)
             val predictedBox = predictBox(track, dtMs)
+            val allowZoomScaleJump = pendingLensReattach &&
+                nowMs >= lensSettleUntilMs &&
+                track.id == activeTrackId
             for (detIdx in detections.indices) {
                 val box = detections[detIdx].normalizedVehicleBox
                 val matchesRef = isSpatiallyContinuous(track.rawBox, box, isSoloCandidate = isSolo)
                 val matchesPred = isSpatiallyContinuous(predictedBox, box, isSoloCandidate = isSolo)
-                if (!matchesRef && !matchesPred) continue
+                val matchesZoomReattach = allowZoomScaleJump &&
+                    centroidDistance(track.rawBox, box) <= LENS_REATTACH_CENTROID_DIST
+                if (!matchesRef && !matchesPred && !matchesZoomReattach) continue
 
                 val iou = max(computeIoU(track.rawBox, box), computeIoU(predictedBox, box))
                 val dist = min(centroidDistance(track.rawBox, box), centroidDistance(predictedBox, box))
@@ -267,7 +348,11 @@ class LiveVehicleTracker(
 
             updateVelocity(track, box, dtMs)
             track.rawBox = box
-            track.smoothedBox = adaptiveSmoothBox(track.smoothedBox, box)
+            track.smoothedBox = if (pendingLensReattach && pair.trackId == activeTrackId) {
+                box
+            } else {
+                adaptiveSmoothBox(track.smoothedBox, box)
+            }
             track.lastSeenMs = nowMs
             updateCenteringState(track, box, nowMs)
 
@@ -350,6 +435,10 @@ class LiveVehicleTracker(
         if (update != null) {
             val matched = update.detection
             val box = matched.normalizedVehicleBox
+            val postLensReattach = pendingLensReattach
+            if (pendingLensReattach) {
+                pendingLensReattach = false
+            }
 
             // Only switch targets if a *different* tracked vehicle holds the center while the locked
             // vehicle has drifted off-center (and never interrupt an in-flight Pass 1 scan or an
@@ -385,7 +474,8 @@ class LiveVehicleTracker(
                 val areaShift = abs(area - track.lastAngleArea) / max(0.01f, track.lastAngleArea)
 
                 val meaningfulAngleChange =
-                    (elapsedSinceLast >= MIN_ANGLE_INTERVAL_MS && (aspectShift >= ASPECT_SHIFT_THRESHOLD || areaShift >= AREA_SHIFT_THRESHOLD)) ||
+                    (postLensReattach && areaShift >= AREA_SHIFT_THRESHOLD) ||
+                        (elapsedSinceLast >= MIN_ANGLE_INTERVAL_MS && (aspectShift >= ASPECT_SHIFT_THRESHOLD || areaShift >= AREA_SHIFT_THRESHOLD)) ||
                         elapsedSinceLast >= FALLBACK_PAN_ANGLE_INTERVAL_MS
 
                 if (meaningfulAngleChange) {
@@ -395,7 +485,8 @@ class LiveVehicleTracker(
             }
 
             val needsAppearanceCheck = track.pass1Triggered && !triggerPass1 && (
-                update.gapMs >= APPEARANCE_VERIFY_GAP_MS ||
+                postLensReattach ||
+                    update.gapMs >= APPEARANCE_VERIFY_GAP_MS ||
                     update.motionDelta >= LARGE_JUMP_VERIFY_DIST
                 )
 
@@ -409,6 +500,7 @@ class LiveVehicleTracker(
                 triggerPass1 = triggerPass1,
                 captureNewAngleSample = captureAngle,
                 requiresAppearanceVerification = needsAppearanceCheck,
+                isLensSettling = false,
                 unlockedPreviousTrackId = null,
                 frameMotionDelta = update.motionDelta
             )
@@ -732,12 +824,14 @@ class LiveVehicleTracker(
         const val IN_FLIGHT_OCCLUSION_GRACE_MS: Long = 2_000L
         const val SWITCH_COOLDOWN_MS: Long = 1_500L
         const val CANCEL_COOLDOWN_MS: Long = 380L
+        const val LENS_SETTLE_MS: Long = 300L
         const val CHALLENGER_TAKEOVER_MS: Long = 650L
         const val MANUAL_SELECT_GRACE_MS: Long = 2_500L
         const val MAX_ANGLE_SAMPLES: Int = 3
         const val APPEARANCE_VERIFY_GAP_MS: Long = 150L
         const val LARGE_JUMP_VERIFY_DIST: Float = 0.24f
 
+        private const val LENS_REATTACH_CENTROID_DIST: Float = 0.35f
         private const val TAP_HIT_MARGIN: Int = 30
         private const val BACKGROUND_TRACK_TTL_MS: Long = 450L
         private const val MIN_ANGLE_INTERVAL_MS: Long = 900L

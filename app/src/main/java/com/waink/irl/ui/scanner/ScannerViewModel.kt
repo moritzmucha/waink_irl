@@ -268,7 +268,7 @@ class ScannerViewModel(
                         }
 
                         val matched = step.matchedDetection
-                        if (matched != null) {
+                        if (matched != null && !step.isLensSettling) {
                             val quality = FrameQualityScorer.scoreFrame(
                                 bitmap = uprightBitmap,
                                 selection = matched,
@@ -325,7 +325,8 @@ class ScannerViewModel(
                             previewBox = previewBox,
                             previewFrameAspectRatio = previewFrameAspectRatio,
                             isAcquiring = false,
-                            isScanningPass1 = session.pass1InFlight && session.recognition == null,
+                            isScanningPass1 = (session.pass1InFlight || !session.pass1Completed) &&
+                                session.recognition == null,
                             isRefiningPass2 = session.pass2InFlight,
                             recognition = session.recognition,
                             loggedSightingId = session.loggedSightingId
@@ -495,6 +496,41 @@ class ScannerViewModel(
             liveTracker.cancelActiveLock(System.currentTimeMillis())
         }
         _liveTracking.value = LiveTrackingUiState()
+    }
+
+    /**
+     * Handles a physical lens switch or significant (`>= 30%`) pinch-zoom shift in Live mode:
+     * - Cancels an unfinished premature 1× Pass 1 (if no recognition result exists yet) so a clean
+     *   Pass 1 runs at the newly selected lens after a ~300 ms optics/AF settle pause.
+     * - Never discards an already-completed 1× recognition or `bestBitmap`: if the new lens fails
+     *   to focus, the crisp 1× result & photo stay intact; if it focuses sharply, the higher-detail
+     *   frame naturally outscores 1× and upgrades the Garage photo in-place.
+     */
+    fun onLensOrZoomChanged() {
+        if (settings.value.captureMode != CaptureMode.LIVE) return
+        val nowMs = System.currentTimeMillis()
+        synchronized(liveStateLock) {
+            if (_phase.value !is ScannerPhase.CameraReady || isFreezingLiveTrack) return
+            val session = activeLiveSession
+            val cancelPrematurePass1 = session != null &&
+                session.pass1InFlight &&
+                session.recognition == null &&
+                !session.freezeToDetailOnPass1
+
+            if (cancelPrematurePass1) {
+                livePass1Job?.cancel()
+                livePass1Job = null
+                session!!.pass1InFlight = false
+                session.pass1Completed = false
+                session.angleCrops.clear()
+                session.anchorEmbedding = null
+            }
+
+            liveTracker.notifyLensOrZoomChanged(
+                nowMs = nowMs,
+                resetUnfinishedPass1 = cancelPrematurePass1
+            )
+        }
     }
 
     /**

@@ -353,4 +353,62 @@ class LiveVehicleTrackerTest {
         assertTrue(heldDuringGrace.isLocked)
         assertEquals(switchedTrack.newTrackId, heldDuringGrace.activeTrackId)
     }
+
+    @Test
+    fun lensSwitchDuringCompletedTrack_preservesTrackReattachesAcrossZoomJumpAndFlagsVerification() {
+        val tracker = LiveVehicleTracker()
+        val small1xCar = det(380, 400, 560, 600) // small distant 1× car
+        val largeZoomedCar = det(150, 150, 850, 850) // zoomed 5× car (area jump > 10×, IoU < 0.08)
+
+        tracker.update(listOf(small1xCar), nowMs = 0L)
+        val locked = tracker.update(listOf(small1xCar), nowMs = 300L)
+        assertTrue(locked.isLocked)
+        val trackId = locked.activeTrackId!!
+
+        // User switches lens after 1× Pass 1 already ran (preserving 1× result)
+        tracker.notifyLensOrZoomChanged(nowMs = 500L, resetUnfinishedPass1 = false)
+
+        // During 300ms settle window: track stays locked, isLensSettling=true, no premature triggers
+        val settling = tracker.update(listOf(largeZoomedCar), nowMs = 650L)
+        assertTrue(settling.isLocked)
+        assertTrue(settling.isLensSettling)
+        assertEquals(trackId, settling.activeTrackId)
+        assertFalse(settling.triggerPass1)
+        assertFalse(settling.captureNewAngleSample)
+
+        // Right after 300ms settle: re-attaches across the large zoom scale jump, flags
+        // MobileNetV3 appearance verification, and requests a zoomed angle sample for refinement
+        val settled = tracker.update(listOf(largeZoomedCar), nowMs = 850L)
+        assertTrue(settled.isLocked)
+        assertFalse(settled.isLensSettling)
+        assertEquals(trackId, settled.activeTrackId)
+        assertTrue(settled.requiresAppearanceVerification)
+        assertTrue(settled.captureNewAngleSample)
+    }
+
+    @Test
+    fun lensSwitchWhilePass1InFlight_cancelsPrematurePass1AndFiresFreshPass1AfterSettle() {
+        val tracker = LiveVehicleTracker()
+        val car1x = det(360, 380, 580, 620)
+        val car2x = det(220, 220, 760, 780)
+
+        tracker.update(listOf(car1x), nowMs = 0L)
+        val initialPass1 = tracker.update(listOf(car1x), nowMs = 300L)
+        assertTrue(initialPass1.triggerPass1)
+        val trackId = initialPass1.activeTrackId!!
+
+        // User switches to 2× while premature 1× Pass 1 was still in-flight
+        tracker.notifyLensOrZoomChanged(nowMs = 400L, resetUnfinishedPass1 = true)
+
+        val settling = tracker.update(listOf(car2x), nowMs = 550L)
+        assertTrue(settling.isLensSettling)
+        assertFalse(settling.triggerPass1)
+
+        // After 300ms optics settle -> launches clean Pass 1 at 2× zoom on the same track
+        val freshPass1 = tracker.update(listOf(car2x), nowMs = 750L)
+        assertTrue(freshPass1.isLocked)
+        assertFalse(freshPass1.isLensSettling)
+        assertTrue(freshPass1.triggerPass1)
+        assertEquals(trackId, freshPass1.activeTrackId)
+    }
 }
