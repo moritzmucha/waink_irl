@@ -279,4 +279,78 @@ class LiveVehicleTrackerTest {
         assertTrue(lockedB.triggerPass1)
         assertNotEquals(oldId, lockedB.activeTrackId)
     }
+
+    @Test
+    fun cancelActiveLock_usesShortCooldownAndDoesNotPermanentlyBanVehicle() {
+        val tracker = LiveVehicleTracker()
+        val carA = det(300, 320, 650, 680)
+
+        tracker.update(listOf(carA), nowMs = 0L)
+        val locked = tracker.update(listOf(carA), nowMs = 300L)
+        val oldId = locked.activeTrackId!!
+
+        // User taps Cancel Lock-On at t=500ms
+        val cancelledId = tracker.cancelActiveLock(nowMs = 500L)
+        assertEquals(oldId, cancelledId)
+
+        // During the brief 380ms cooldown (e.g. t=700ms), HUD stays clean and does not re-acquire
+        val duringPause = tracker.update(listOf(carA), nowMs = 700L)
+        assertFalse(duringPause.isLocked)
+        assertFalse(duringPause.isAcquiring)
+        assertNull(duringPause.smoothedBox)
+
+        // Right after 380ms cooldown (t=900ms), the car is NOT banned — it begins acquiring cleanly
+        val afterPause1 = tracker.update(listOf(carA), nowMs = 900L)
+        assertFalse(afterPause1.isLocked)
+        assertTrue(afterPause1.isAcquiring)
+
+        // After acquireHoldMs (260ms) -> locks cleanly onto a fresh track ID
+        val relocked = tracker.update(listOf(carA), nowMs = 1_200L)
+        assertTrue(relocked.isLocked)
+        assertTrue(relocked.triggerPass1)
+        assertNotEquals(oldId, relocked.activeTrackId)
+    }
+
+    @Test
+    fun selectTrackAtPoint_handlesEmptySpaceActiveCarAndSmartSwitchToBackgroundCar() {
+        val tracker = LiveVehicleTracker()
+        val carA = det(300, 320, 650, 660) // centered
+        val carB = det(320, 740, 640, 970) // off-center right
+
+        // Lock onto centered Car A while Car B is silently tracked on the right
+        tracker.update(listOf(carA, carB), nowMs = 0L)
+        val lockedA = tracker.update(listOf(carA, carB), nowMs = 300L)
+        assertTrue(lockedA.isLocked)
+        val trackAId = lockedA.activeTrackId!!
+
+        // 1. Tap empty space -> NoVehicleAtPoint (naive tap-to-focus only)
+        assertEquals(
+            TapSelectResult.NoVehicleAtPoint,
+            tracker.selectTrackAtPoint(normX = 80, normY = 80, nowMs = 400L)
+        )
+
+        // 2. Tap already-locked Car A -> AlreadyActive (refocus without dropping lock)
+        assertEquals(
+            TapSelectResult.AlreadyActive(trackAId),
+            tracker.selectTrackAtPoint(normX = 490, normY = 475, nowMs = 420L)
+        )
+
+        // 3. Tap silently tracked Car B -> immediate smart lock switch with zero cooldown
+        val switched = tracker.selectTrackAtPoint(normX = 850, normY = 480, nowMs = 450L)
+        assertTrue(switched is TapSelectResult.SwitchedTrack)
+        val switchedTrack = switched as TapSelectResult.SwitchedTrack
+        assertEquals(trackAId, switchedTrack.previousTrackId)
+        assertNotEquals(trackAId, switchedTrack.newTrackId)
+
+        // Next frame immediately triggers Pass 1 on Car B
+        val nextFrame = tracker.update(listOf(carA, carB), nowMs = 490L)
+        assertTrue(nextFrame.isLocked)
+        assertTrue(nextFrame.triggerPass1)
+        assertEquals(switchedTrack.newTrackId, nextFrame.activeTrackId)
+
+        // Car A sitting in the center does NOT immediately hijack Car B during manual-select grace
+        val heldDuringGrace = tracker.update(listOf(carA, carB), nowMs = 1_400L)
+        assertTrue(heldDuringGrace.isLocked)
+        assertEquals(switchedTrack.newTrackId, heldDuringGrace.activeTrackId)
+    }
 }

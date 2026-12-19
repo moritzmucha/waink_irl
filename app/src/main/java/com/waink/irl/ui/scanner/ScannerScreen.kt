@@ -16,6 +16,7 @@ import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.MeteringPointFactory
 import androidx.camera.core.Preview
 import androidx.camera.core.SurfaceOrientedMeteringPointFactory
 import androidx.camera.core.resolutionselector.ResolutionSelector
@@ -23,6 +24,7 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -33,6 +35,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -52,7 +55,7 @@ import androidx.compose.foundation.shape.CutCornerShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CameraAlt
-import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FlashAuto
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
@@ -117,8 +120,10 @@ import com.waink.irl.ui.components.rememberPhotoAspectRatio
 import com.waink.irl.ui.theme.AntonDisplayFont
 import com.waink.irl.ui.theme.HudColors
 import com.waink.irl.ui.theme.rarityAccentColor
+import kotlinx.coroutines.delay
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
@@ -181,6 +186,8 @@ fun ScannerScreen(
     val flashMode = settings.cameraFlashMode
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
+    var previewMeteringFactory by remember { mutableStateOf<MeteringPointFactory?>(null) }
+    var tapFocusFeedback by remember { mutableStateOf<TapFocusFeedback?>(null) }
     var zoomSystem by remember { mutableStateOf(CameraZoomSystem.FALLBACK_SINGLE_LENS) }
     var activeLens by remember { mutableStateOf(CameraZoomSystem.FALLBACK_SINGLE_LENS.defaultLens) }
     var boundCameraId by remember { mutableStateOf<String?>(null) }
@@ -247,6 +254,7 @@ fun ScannerScreen(
     val latestCaptureMode by rememberUpdatedState(settings.captureMode)
     val latestImageCapture by rememberUpdatedState(imageCapture)
     val latestBoundCamera by rememberUpdatedState(boundCamera)
+    val latestMeteringFactory by rememberUpdatedState(previewMeteringFactory)
     val latestHasCameraPermission by rememberUpdatedState(hasCameraPermission)
 
     fun triggerShutterCapture() {
@@ -279,9 +287,50 @@ fun ScannerScreen(
         if (!latestHasCameraPermission || latestPhase !is ScannerPhase.CameraReady) return false
         val camera = latestBoundCamera ?: return false
         val point = SurfaceOrientedMeteringPointFactory(1f, 1f).createPoint(0.50f, 0.47f)
-        val action = FocusMeteringAction.Builder(point).build()
+        val action = FocusMeteringAction.Builder(point)
+            .setAutoCancelDuration(3, TimeUnit.SECONDS)
+            .build()
         camera.cameraControl.startFocusAndMetering(action)
         return true
+    }
+
+    fun triggerTapFocus(offset: Offset, containerWidth: Float, containerHeight: Float) {
+        if (!latestHasCameraPermission || latestPhase !is ScannerPhase.CameraReady) return
+        val camera = latestBoundCamera
+        if (camera != null && containerWidth > 0f && containerHeight > 0f) {
+            val point = latestMeteringFactory?.createPoint(offset.x, offset.y)
+                ?: SurfaceOrientedMeteringPointFactory(containerWidth, containerHeight)
+                    .createPoint(offset.x, offset.y)
+            val action = FocusMeteringAction.Builder(
+                point,
+                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+            )
+                .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                .build()
+            camera.cameraControl.startFocusAndMetering(action)
+        }
+        val switchedToVehicle = if (latestCaptureMode == CaptureMode.LIVE) {
+            viewModel.onTapLivePreview(
+                tapX = offset.x,
+                tapY = offset.y,
+                containerWidth = containerWidth,
+                containerHeight = containerHeight
+            )
+        } else {
+            false
+        }
+        tapFocusFeedback = TapFocusFeedback(
+            position = offset,
+            isSmartVehicleLock = switchedToVehicle,
+            timestampMs = System.currentTimeMillis()
+        )
+    }
+
+    LaunchedEffect(tapFocusFeedback?.timestampMs) {
+        if (tapFocusFeedback != null) {
+            delay(950L)
+            tapFocusFeedback = null
+        }
     }
 
     val hardwareKeyHost = LocalHardwareCameraKeyHost.current
@@ -330,13 +379,14 @@ fun ScannerScreen(
                                 targetNativeZoom = def.targetNativeZoomRatio
                             }
                         },
-                        onCameraBound = { camera, capture ->
+                        onCameraBound = { camera, capture, meteringFactory ->
                             boundCamera = camera
                             imageCapture = capture
+                            previewMeteringFactory = meteringFactory
                         },
                         modifier = Modifier.fillMaxSize()
                     )
-                    // Pinch-to-zoom layer above PreviewView (underneath HUD buttons) for reliable multi-touch
+                    // Pinch-to-zoom & tap-to-focus / smart tap-to-switch layer above PreviewView
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -362,7 +412,19 @@ fun ScannerScreen(
                                     }
                                 }
                             }
+                            .pointerInput(Unit) {
+                                detectTapGestures { offset ->
+                                    triggerTapFocus(
+                                        offset = offset,
+                                        containerWidth = size.width.toFloat(),
+                                        containerHeight = size.height.toFloat()
+                                    )
+                                }
+                            }
                     )
+                    tapFocusFeedback?.let { feedback ->
+                        TapFocusReticle(feedback = feedback)
+                    }
                     TacticalViewfinderCrosshair(
                         showOuterBrackets = !(settings.captureMode == CaptureMode.LIVE && liveTracking.hasOverlay)
                     )
@@ -505,7 +567,7 @@ fun ScannerScreen(
                     currentVirtualZoom = virtualZoom,
                     canCapture = hasCameraPermission && imageCapture != null,
                     onSelectLens = ::selectLens,
-                    onCycleLens = { selectLens(zoomSystem.nextLensAfter(activeLens)) },
+                    onCancelLiveLock = { viewModel.cancelLiveLock() },
                     onGalleryClick = {
                         photoPickerLauncher.launch(
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -608,7 +670,7 @@ private fun CameraPreviewLayer(
     liveTargetHeightPx: Int,
     onLiveFrame: (uprightBitmap: Bitmap, previewAspectRatio: Float, rotationToPreviewDegrees: Int) -> Unit,
     onZoomSystemDiscovered: (CameraZoomSystem) -> Unit,
-    onCameraBound: (Camera, ImageCapture) -> Unit,
+    onCameraBound: (Camera, ImageCapture, MeteringPointFactory) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -764,7 +826,7 @@ private fun CameraPreviewLayer(
                     latestInitialZoom
                 }
                 camera.cameraControl.setZoomRatio(clamped)
-                onCameraBound(camera, capture)
+                onCameraBound(camera, capture, previewView.meteringPointFactory)
             }
         }
 
@@ -993,7 +1055,7 @@ private fun CameraBottomControlBar(
     currentVirtualZoom: Float,
     canCapture: Boolean,
     onSelectLens: (CameraLensOption) -> Unit,
-    onCycleLens: () -> Unit,
+    onCancelLiveLock: () -> Unit,
     onGalleryClick: () -> Unit,
     onCaptureClick: () -> Unit,
     onToggleFlash: () -> Unit,
@@ -1039,8 +1101,10 @@ private fun CameraBottomControlBar(
                 lenses = zoomSystem.lenses,
                 activeLens = activeLens,
                 currentVirtualZoom = currentVirtualZoom,
+                showCancelLockSlot = isLiveMode,
+                canCancelLiveLock = isLiveMode && liveTracking.hasOverlay,
                 onSelectLens = onSelectLens,
-                onCycleLens = onCycleLens
+                onCancelLiveLock = onCancelLiveLock
             )
         }
 
@@ -1140,8 +1204,10 @@ private fun CameraLensSwitcherBar(
     lenses: List<CameraLensOption>,
     activeLens: CameraLensOption,
     currentVirtualZoom: Float,
+    showCancelLockSlot: Boolean,
+    canCancelLiveLock: Boolean,
     onSelectLens: (CameraLensOption) -> Unit,
-    onCycleLens: () -> Unit
+    onCancelLiveLock: () -> Unit
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -1181,25 +1247,96 @@ private fun CameraLensSwitcherBar(
             }
         }
 
-        if (lenses.size > 1) {
+        if (showCancelLockSlot) {
+            val borderColor by animateColorAsState(
+                targetValue = if (canCancelLiveLock) {
+                    HudColors.AlertCrimson.copy(alpha = 0.85f)
+                } else {
+                    HudColors.HairlineBorder.copy(alpha = 0.55f)
+                },
+                animationSpec = tween(180),
+                label = "cancelLockBorder"
+            )
+            val iconTint by animateColorAsState(
+                targetValue = if (canCancelLiveLock) {
+                    HudColors.AlertCrimson
+                } else {
+                    HudColors.TextMuted.copy(alpha = 0.40f)
+                },
+                animationSpec = tween(180),
+                label = "cancelLockTint"
+            )
             Surface(
                 modifier = Modifier
                     .size(36.dp)
-                    .clickable(onClick = onCycleLens),
+                    .clickable(enabled = canCancelLiveLock, onClick = onCancelLiveLock),
                 shape = CutCornerShape(topStart = 8.dp, bottomEnd = 8.dp),
-                color = HudColors.GlassBackdrop,
-                border = BorderStroke(1.dp, HudColors.ElectricCyan.copy(alpha = 0.65f))
+                color = if (canCancelLiveLock) {
+                    HudColors.AlertCrimson.copy(alpha = 0.14f)
+                } else {
+                    HudColors.GlassBackdrop
+                },
+                border = BorderStroke(1.dp, borderColor)
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
-                        imageVector = Icons.Default.Cameraswitch,
-                        contentDescription = "Switch camera lens",
-                        tint = HudColors.ElectricCyan,
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Cancel vehicle lock-on",
+                        tint = iconTint,
                         modifier = Modifier.size(18.dp)
                     )
                 }
             }
         }
+    }
+}
+
+private data class TapFocusFeedback(
+    val position: Offset,
+    val isSmartVehicleLock: Boolean,
+    val timestampMs: Long
+)
+
+/**
+ * Brief tactical corner-bracket focus pulse rendered at the tapped viewfinder location.
+ */
+@Composable
+private fun TapFocusReticle(feedback: TapFocusFeedback) {
+    val scale = remember(feedback.timestampMs) { Animatable(1.38f) }
+    val alpha = remember(feedback.timestampMs) { Animatable(1f) }
+
+    LaunchedEffect(feedback.timestampMs) {
+        scale.animateTo(1.0f, animationSpec = tween(durationMillis = 170))
+        delay(520L)
+        alpha.animateTo(0f, animationSpec = tween(durationMillis = 240))
+    }
+
+    val color = (if (feedback.isSmartVehicleLock) HudColors.ElectricCyan else HudColors.CashEmerald)
+        .copy(alpha = alpha.value)
+    val shadow = Color.Black.copy(alpha = 0.45f * alpha.value)
+
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val half = 26.dp.toPx() * scale.value
+        val len = half * 0.45f
+        val stroke = 2.5.dp.toPx()
+        val cx = feedback.position.x
+        val cy = feedback.position.y
+        val left = cx - half
+        val right = cx + half
+        val top = cy - half
+        val bottom = cy + half
+
+        fun drawCorner(x: Float, y: Float, dx: Float, dy: Float) {
+            drawLine(shadow, Offset(x, y), Offset(x + dx, y), stroke + 2f, StrokeCap.Square)
+            drawLine(shadow, Offset(x, y), Offset(x, y + dy), stroke + 2f, StrokeCap.Square)
+            drawLine(color, Offset(x, y), Offset(x + dx, y), stroke, StrokeCap.Square)
+            drawLine(color, Offset(x, y), Offset(x, y + dy), stroke, StrokeCap.Square)
+        }
+
+        drawCorner(left, top, len, len)
+        drawCorner(right, top, -len, len)
+        drawCorner(left, bottom, len, -len)
+        drawCorner(right, bottom, -len, -len)
     }
 }
 

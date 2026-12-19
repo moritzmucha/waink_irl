@@ -52,6 +52,21 @@ fun relativePhysicalRotationDegrees(displayRotation: Int, physicalTargetRotation
 }
 
 /**
+ * Rotates a `[0..1000]` normalized point `(x, y)` clockwise by `0`, `90`, `180`, or `270` degrees.
+ */
+fun rotateNormalizedPoint(x: Int, y: Int, clockwiseDegrees: Int): Pair<Int, Int> {
+    val cx = x.coerceIn(0, 1000)
+    val cy = y.coerceIn(0, 1000)
+    val norm = ((clockwiseDegrees % 360) + 360) % 360
+    return when (norm) {
+        90 -> (1000 - cy).coerceIn(0, 1000) to cx
+        180 -> (1000 - cx).coerceIn(0, 1000) to (1000 - cy).coerceIn(0, 1000)
+        270 -> cy to (1000 - cx).coerceIn(0, 1000)
+        else -> cx to cy
+    }
+}
+
+/**
  * Rotates a `[0..1000]` normalized bounding box clockwise by `0`, `90`, `180`, or `270` degrees.
  */
 fun rotateNormalizedBox(box: NormalizedBoundingBox, clockwiseDegrees: Int): NormalizedBoundingBox {

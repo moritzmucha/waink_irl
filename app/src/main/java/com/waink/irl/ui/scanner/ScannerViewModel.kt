@@ -20,12 +20,16 @@ import com.waink.irl.data.recognition.LiveVehicleTracker
 import com.waink.irl.data.recognition.LocalVehicleDetector
 import com.waink.irl.data.recognition.LocalVehicleEmbedder
 import com.waink.irl.data.recognition.RecognitionOutcome
+import com.waink.irl.data.recognition.TapSelectResult
 import com.waink.irl.data.recognition.VehicleRecognitionCoordinator
 import com.waink.irl.domain.model.MarketCurrency
 import com.waink.irl.domain.model.MarketRegion
 import com.waink.irl.domain.model.NormalizedBoundingBox
 import com.waink.irl.domain.model.VehicleRecognitionResult
+import com.waink.irl.ui.components.computeImageProjection
 import com.waink.irl.ui.components.rotateNormalizedBox
+import com.waink.irl.ui.components.rotateNormalizedPoint
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -115,6 +119,8 @@ class ScannerViewModel(
     private var lastProcessedFrameMs: Long = 0L
     private var isFreezingLiveTrack: Boolean = false
     private var liveSessionGeneration: Long = 0L
+    private var lastPreviewFrameAspectRatio: Float? = null
+    private var lastRotationToPreviewDegrees: Int = 0
 
     private data class LiveTrackSession(
         val trackId: Long,
@@ -178,6 +184,8 @@ class ScannerViewModel(
                 if (_phase.value !is ScannerPhase.CameraReady || isFreezingLiveTrack) {
                     return
                 }
+                lastPreviewFrameAspectRatio = previewFrameAspectRatio
+                lastRotationToPreviewDegrees = rotationToPreviewDegrees
                 capturedGeneration = liveSessionGeneration
                 val isScanInFlight = activeLiveSession?.pass1InFlight == true
                 step = liveTracker.update(detections, nowMs, isScanInFlight = isScanInFlight)
@@ -477,6 +485,80 @@ class ScannerViewModel(
             }
         }
         return true
+    }
+
+    fun cancelLiveLock() {
+        synchronized(liveStateLock) {
+            liveSessionGeneration += 1L
+            isFreezingLiveTrack = false
+            teardownActiveSessionLocked()
+            liveTracker.cancelActiveLock(System.currentTimeMillis())
+        }
+        _liveTracking.value = LiveTrackingUiState()
+    }
+
+    /**
+     * Handles a live-viewfinder tap at `(tapX, tapY)` in container pixel coordinates:
+     * - If the tap hits a different silently tracked vehicle, immediately switches lock onto it
+     *   and returns `true` ("smart" tap-to-focus + lock switch).
+     * - If the tap hits empty space or the already-locked vehicle, leaves tracking intact and
+     *   returns `false` (naive focus / refocus in place).
+     */
+    fun onTapLivePreview(
+        tapX: Float,
+        tapY: Float,
+        containerWidth: Float,
+        containerHeight: Float
+    ): Boolean {
+        if (containerWidth <= 0f || containerHeight <= 0f) return false
+        if (settings.value.captureMode != CaptureMode.LIVE) return false
+
+        val nextUiState: LiveTrackingUiState? = synchronized(liveStateLock) {
+            if (_phase.value !is ScannerPhase.CameraReady || isFreezingLiveTrack) {
+                return false
+            }
+            val projection = computeImageProjection(
+                imageAspectRatio = lastPreviewFrameAspectRatio,
+                containerWidth = containerWidth,
+                containerHeight = containerHeight,
+                useFit = false
+            )
+            if (projection.renderedWidth <= 0f || projection.renderedHeight <= 0f) return false
+
+            val previewNormX = (((tapX - projection.offsetX) / projection.renderedWidth) * 1000f)
+                .roundToInt()
+                .coerceIn(0, 1000)
+            val previewNormY = (((tapY - projection.offsetY) / projection.renderedHeight) * 1000f)
+                .roundToInt()
+                .coerceIn(0, 1000)
+            val inverseRotation = (360 - lastRotationToPreviewDegrees) % 360
+            val (trackerX, trackerY) = rotateNormalizedPoint(previewNormX, previewNormY, inverseRotation)
+
+            when (val selected = liveTracker.selectTrackAtPoint(trackerX, trackerY, System.currentTimeMillis())) {
+                is TapSelectResult.SwitchedTrack -> {
+                    liveSessionGeneration += 1L
+                    teardownActiveSessionLocked()
+                    activeLiveSession = LiveTrackSession(trackId = selected.newTrackId)
+                    val previewBox = rotateNormalizedBox(selected.smoothedBox, lastRotationToPreviewDegrees)
+                    LiveTrackingUiState(
+                        trackId = selected.newTrackId,
+                        previewBox = previewBox,
+                        previewFrameAspectRatio = lastPreviewFrameAspectRatio,
+                        isAcquiring = false,
+                        isScanningPass1 = true
+                    )
+                }
+
+                is TapSelectResult.AlreadyActive,
+                TapSelectResult.NoVehicleAtPoint -> null
+            }
+        }
+
+        if (nextUiState != null) {
+            _liveTracking.value = nextUiState
+            return true
+        }
+        return false
     }
 
     fun resetLiveTracking() {

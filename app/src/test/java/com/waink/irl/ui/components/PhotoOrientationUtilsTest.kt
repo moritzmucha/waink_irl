@@ -103,6 +103,16 @@ class PhotoOrientationUtilsTest {
             val rotated = rotateNormalizedBox(original, deg)
             val restored = rotateNormalizedBox(rotated, (360 - deg) % 360)
             assertEquals("Round-trip failed for $deg°", original, restored)
+
+            // A point inside the box must stay inside the rotated box and round-trip back identically
+            val px = 410
+            val py = 360
+            val (rx, ry) = rotateNormalizedPoint(px, py, deg)
+            assertTrue("Rotated point X outside box for $deg°", rx in rotated.xmin..rotated.xmax)
+            assertTrue("Rotated point Y outside box for $deg°", ry in rotated.ymin..rotated.ymax)
+            val (restoredX, restoredY) = rotateNormalizedPoint(rx, ry, (360 - deg) % 360)
+            assertEquals("Point X round-trip failed for $deg°", px, restoredX)
+            assertEquals("Point Y round-trip failed for $deg°", py, restoredY)
         }
 
         // Portrait display (0°, back camera sensorToDisplayDeg = 90°):

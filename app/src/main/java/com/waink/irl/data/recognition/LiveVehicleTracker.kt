@@ -25,6 +25,24 @@ data class TrackerStepResult(
 )
 
 /**
+ * Outcome of tapping a normalized `(0..1000)` point in the live camera viewfinder.
+ */
+sealed interface TapSelectResult {
+    /** No tracked vehicle covers the tapped point -> perform standard tap-to-focus only. */
+    data object NoVehicleAtPoint : TapSelectResult
+
+    /** Tapped point hit the currently active track -> refocus without disrupting the active lock. */
+    data class AlreadyActive(val trackId: Long) : TapSelectResult
+
+    /** Tapped point hit a different tracked vehicle -> immediately switch lock onto [newTrackId]. */
+    data class SwitchedTrack(
+        val previousTrackId: Long?,
+        val newTrackId: Long,
+        val smoothedBox: NormalizedBoundingBox
+    ) : TapSelectResult
+}
+
+/**
  * Shake-tolerant, class-agnostic Multi-Object Tracker (MOT) for live vehicle scanning.
  *
  * Key design properties:
@@ -44,10 +62,12 @@ class LiveVehicleTracker(
     private val occlusionGraceMs: Long = OCCLUSION_GRACE_MS,
     private val inFlightOcclusionGraceMs: Long = IN_FLIGHT_OCCLUSION_GRACE_MS,
     private val switchCooldownMs: Long = SWITCH_COOLDOWN_MS,
+    private val cancelCooldownMs: Long = CANCEL_COOLDOWN_MS,
     private val challengerTakeoverMs: Long = CHALLENGER_TAKEOVER_MS
 ) {
     private var nextTrackId: Long = 1L
-    private var lastUnlockMs: Long = Long.MIN_VALUE
+    private var cooldownUntilMs: Long = Long.MIN_VALUE
+    private var isCancelCooldown: Boolean = false
 
     private val tracks = LinkedHashMap<Long, TrackedVehicle>()
     private var activeTrackId: Long? = null
@@ -66,7 +86,8 @@ class LiveVehicleTracker(
         var lastAngleAspectRatio: Float = 1f,
         var lastAngleArea: Float = 0f,
         var angleSamplesCaptured: Int = 0,
-        var challengerSinceMs: Long? = null
+        var challengerSinceMs: Long? = null,
+        var manualSelectUntilMs: Long = Long.MIN_VALUE
     )
 
     private data class MatchCandidate(
@@ -84,7 +105,69 @@ class LiveVehicleTracker(
     fun reset() {
         tracks.clear()
         activeTrackId = null
-        lastUnlockMs = Long.MIN_VALUE
+        cooldownUntilMs = Long.MIN_VALUE
+        isCancelCooldown = false
+    }
+
+    /**
+     * Cancels the current lock or in-progress acquisition with a brief [cancelCooldownMs] (~380 ms)
+     * pause and no permanent blacklist, giving the user a quick beat to pan onto another vehicle.
+     */
+    fun cancelActiveLock(nowMs: Long): Long? {
+        val previousId = activeTrackId
+        if (previousId != null) {
+            tracks.remove(previousId)
+            activeTrackId = null
+        }
+        // Reset centering timers on all remaining tracks so acquisition restarts cleanly after cooldown
+        for (track in tracks.values) {
+            track.centeredSinceMs = null
+            track.centeredFrameCount = 0
+            track.challengerSinceMs = null
+        }
+        cooldownUntilMs = nowMs + cancelCooldownMs
+        isCancelCooldown = true
+        return previousId
+    }
+
+    /**
+     * Smart tap-to-switch: checks whether `(normX, normY)` in upright `[0..1000]` coordinates hits
+     * a currently tracked vehicle.
+     * - Empty space -> [TapSelectResult.NoVehicleAtPoint] (naive tap-to-focus only)
+     * - Already-locked vehicle -> [TapSelectResult.AlreadyActive] (refocus without dropping lock)
+     * - Different tracked vehicle -> immediately promotes it to the active track with zero cooldown
+     */
+    fun selectTrackAtPoint(normX: Int, normY: Int, nowMs: Long): TapSelectResult {
+        val hit = findTrackAtPoint(normX, normY, nowMs) ?: return TapSelectResult.NoVehicleAtPoint
+        val currentActiveId = activeTrackId
+        if (hit.id == currentActiveId) {
+            return TapSelectResult.AlreadyActive(hit.id)
+        }
+
+        // Demote any previous active track cleanly back to a silent background track
+        if (currentActiveId != null) {
+            tracks[currentActiveId]?.let { prev ->
+                prev.pass1Triggered = false
+                prev.centeredSinceMs = null
+                prev.centeredFrameCount = 0
+                prev.challengerSinceMs = null
+                prev.manualSelectUntilMs = Long.MIN_VALUE
+            }
+        }
+
+        activeTrackId = hit.id
+        cooldownUntilMs = Long.MIN_VALUE
+        isCancelCooldown = false
+        hit.pass1Triggered = false
+        hit.angleSamplesCaptured = 0
+        hit.challengerSinceMs = null
+        hit.manualSelectUntilMs = nowMs + MANUAL_SELECT_GRACE_MS
+
+        return TapSelectResult.SwitchedTrack(
+            previousTrackId = currentActiveId,
+            newTrackId = hit.id,
+            smoothedBox = hit.smoothedBox
+        )
     }
 
     /**
@@ -102,7 +185,8 @@ class LiveVehicleTracker(
         val oldId = activeTrackId ?: return null
         tracks.remove(oldId)
         activeTrackId = null
-        lastUnlockMs = Long.MIN_VALUE
+        cooldownUntilMs = Long.MIN_VALUE
+        isCancelCooldown = false
 
         if (replacementBox != null) {
             val newId = nextTrackId++
@@ -268,9 +352,11 @@ class LiveVehicleTracker(
             val box = matched.normalizedVehicleBox
 
             // Only switch targets if a *different* tracked vehicle holds the center while the locked
-            // vehicle has drifted off-center (and never interrupt an in-flight Pass 1 scan).
+            // vehicle has drifted off-center (and never interrupt an in-flight Pass 1 scan or an
+            // explicitly tapped off-center vehicle during its manual-select grace window).
             val lockedInCenter = isInsideLockRetentionZone(box)
-            if (!lockedInCenter && !isScanInFlight) {
+            val inManualGrace = nowMs < track.manualSelectUntilMs
+            if (!lockedInCenter && !isScanInFlight && !inManualGrace) {
                 val hasChallenger = findBestCenteredOtherTrack(track.id, matchedUpdates) != null
                 if (hasChallenger) {
                     val since = track.challengerSinceMs ?: nowMs.also { track.challengerSinceMs = it }
@@ -372,7 +458,8 @@ class LiveVehicleTracker(
     ): TrackerStepResult {
         tracks.remove(previousId)
         activeTrackId = null
-        lastUnlockMs = nowMs
+        cooldownUntilMs = nowMs + switchCooldownMs
+        isCancelCooldown = false
 
         val nextCandidate = findBestCenteredTrack(matchedUpdates)
         val nextDetection = nextCandidate?.let { matchedUpdates[it.id]?.detection }
@@ -395,6 +482,28 @@ class LiveVehicleTracker(
         matchedUpdates: Map<Long, MatchedTrackUpdate>,
         nowMs: Long
     ): TrackerStepResult {
+        if (isCancelCooldown) {
+            if (nowMs < cooldownUntilMs) {
+                for (track in tracks.values) {
+                    track.centeredSinceMs = null
+                    track.centeredFrameCount = 0
+                }
+                return TrackerStepResult(
+                    activeTrackId = null,
+                    smoothedBox = null,
+                    matchedDetection = null,
+                    isLocked = false,
+                    isAcquiring = false,
+                    isOccluded = false,
+                    triggerPass1 = false,
+                    captureNewAngleSample = false,
+                    requiresAppearanceVerification = false,
+                    unlockedPreviousTrackId = null
+                )
+            }
+            isCancelCooldown = false
+        }
+
         val candidate = findBestCenteredTrack(matchedUpdates)
         if (candidate == null) {
             val coasting = tracks.values
@@ -419,7 +528,7 @@ class LiveVehicleTracker(
             candidate.centeredFrameCount = max(1, candidate.centeredFrameCount)
         }
         val heldLongEnough = (nowMs - centeredSince) >= acquireHoldMs && candidate.centeredFrameCount >= 2
-        val cooldownElapsed = lastUnlockMs == Long.MIN_VALUE || (nowMs - lastUnlockMs) >= switchCooldownMs
+        val cooldownElapsed = cooldownUntilMs == Long.MIN_VALUE || nowMs >= cooldownUntilMs
         val detection = matchedUpdates[candidate.id]?.detection
 
         if (heldLongEnough && cooldownElapsed) {
@@ -454,6 +563,39 @@ class LiveVehicleTracker(
             requiresAppearanceVerification = false,
             unlockedPreviousTrackId = null
         )
+    }
+
+    private fun findTrackAtPoint(
+        normX: Int,
+        normY: Int,
+        nowMs: Long
+    ): TrackedVehicle? {
+        val liveTracks = tracks.values.filter {
+            it.id == activeTrackId || (nowMs - it.lastSeenMs) <= BACKGROUND_TRACK_TTL_MS
+        }
+        if (liveTracks.isEmpty()) return null
+
+        fun pointDist(box: NormalizedBoundingBox): Float {
+            val cx = (box.xmin + box.xmax) / 2f
+            val cy = (box.ymin + box.ymax) / 2f
+            return hypot((normX - cx).toDouble(), (normY - cy).toDouble()).toFloat()
+        }
+
+        // Prefer exact box hit first; fall back to slightly padded hit for compact distant cars
+        val exactHits = liveTracks.filter { track ->
+            val b = track.smoothedBox
+            normX in b.xmin..b.xmax && normY in b.ymin..b.ymax
+        }
+        if (exactHits.isNotEmpty()) {
+            return exactHits.minByOrNull { pointDist(it.smoothedBox) }
+        }
+
+        val paddedHits = liveTracks.filter { track ->
+            val b = track.smoothedBox
+            normX in (b.xmin - TAP_HIT_MARGIN)..(b.xmax + TAP_HIT_MARGIN) &&
+                normY in (b.ymin - TAP_HIT_MARGIN)..(b.ymax + TAP_HIT_MARGIN)
+        }
+        return paddedHits.minByOrNull { pointDist(it.smoothedBox) }
     }
 
     private fun findBestCenteredTrack(
@@ -589,11 +731,14 @@ class LiveVehicleTracker(
         const val OCCLUSION_GRACE_MS: Long = 1_200L
         const val IN_FLIGHT_OCCLUSION_GRACE_MS: Long = 2_000L
         const val SWITCH_COOLDOWN_MS: Long = 1_500L
+        const val CANCEL_COOLDOWN_MS: Long = 380L
         const val CHALLENGER_TAKEOVER_MS: Long = 650L
+        const val MANUAL_SELECT_GRACE_MS: Long = 2_500L
         const val MAX_ANGLE_SAMPLES: Int = 3
         const val APPEARANCE_VERIFY_GAP_MS: Long = 150L
         const val LARGE_JUMP_VERIFY_DIST: Float = 0.24f
 
+        private const val TAP_HIT_MARGIN: Int = 30
         private const val BACKGROUND_TRACK_TTL_MS: Long = 450L
         private const val MIN_ANGLE_INTERVAL_MS: Long = 900L
         private const val FALLBACK_PAN_ANGLE_INTERVAL_MS: Long = 1_800L
