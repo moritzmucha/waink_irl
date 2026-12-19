@@ -44,7 +44,7 @@ object VehicleCropMath {
     )
 
     private const val MIN_SCORE = 0.25f
-    private const val DEFAULT_PADDING_FRACTION = 0.12f
+    private const val DEFAULT_PADDING_FRACTION = 0.04f
     private const val VIEWFINDER_CENTER_X = 0.50f
     private const val VIEWFINDER_CENTER_Y = 0.47f
 

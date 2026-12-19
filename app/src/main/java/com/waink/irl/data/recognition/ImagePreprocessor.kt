@@ -22,7 +22,7 @@ import kotlin.math.roundToInt
  * 1. Normalizes EXIF rotation and decodes a high-resolution working image (up to 2400px).
  * 2. Saves a full uncropped display copy (up to 1600px) for the HUD backdrop & Garage.
  * 3. Runs [LocalVehicleDetector] on-device (~15-35ms) to locate the primary motorized vehicle.
- * 4. If detected, crops directly from the high-resolution image (+12% padding) and encodes as lossy WebP:
+ * 4. If detected, crops directly from the high-resolution image (+4% padding) and encodes as lossy WebP:
  *    - In [LatencyProfile.ACCURATE]: retains up to 2048px on the longest edge (WebP quality 78).
  *    - In [LatencyProfile.FAST]: retains up to 1024px on the longest edge (WebP quality 74).
  * 5. If no local box is found, falls back to the full uncropped image capped at 1024px (WebP).
