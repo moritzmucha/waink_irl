@@ -100,11 +100,12 @@ object VehicleCropMath {
                 val cropRight = (rawRight + padX).roundToInt().coerceIn(cropLeft + 1, targetWidth)
                 val cropBottom = (rawBottom + padY).roundToInt().coerceIn(cropTop + 1, targetHeight)
 
+                // Reflect the exact padded crop uploaded to the vision model so the HUD reticle is WYSIWYG.
                 val normalizedBox = NormalizedBoundingBox(
-                    ymin = ((rawTop / targetHeight) * 1000f).roundToInt().coerceIn(0, 1000),
-                    xmin = ((rawLeft / targetWidth) * 1000f).roundToInt().coerceIn(0, 1000),
-                    ymax = ((rawBottom / targetHeight) * 1000f).roundToInt().coerceIn(0, 1000),
-                    xmax = ((rawRight / targetWidth) * 1000f).roundToInt().coerceIn(0, 1000)
+                    ymin = ((cropTop.toFloat() / targetHeight) * 1000f).roundToInt().coerceIn(0, 1000),
+                    xmin = ((cropLeft.toFloat() / targetWidth) * 1000f).roundToInt().coerceIn(0, 1000),
+                    ymax = ((cropBottom.toFloat() / targetHeight) * 1000f).roundToInt().coerceIn(0, 1000),
+                    xmax = ((cropRight.toFloat() / targetWidth) * 1000f).roundToInt().coerceIn(0, 1000)
                 )
                 if (!normalizedBox.isValid()) return@mapNotNull null
 

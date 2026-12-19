@@ -50,11 +50,11 @@ class VehicleCropMathTest {
         assertTrue(crop.top in 490..500)
         assertTrue(crop.height in 800..820)
 
-        // Normalized box reflects unpadded vehicle coordinates in 0..1000
-        assertEquals(313, selection.normalizedVehicleBox.xmin)
-        assertEquals(688, selection.normalizedVehicleBox.xmax)
-        assertEquals(313, selection.normalizedVehicleBox.ymin)
-        assertEquals(688, selection.normalizedVehicleBox.ymax)
+        // Normalized box matches the exact padded cropRect uploaded to the vision model (0..1000)
+        assertEquals(275, selection.normalizedVehicleBox.xmin)
+        assertEquals(725, selection.normalizedVehicleBox.xmax)
+        assertEquals(275, selection.normalizedVehicleBox.ymin)
+        assertEquals(725, selection.normalizedVehicleBox.ymax)
     }
 
     @Test
@@ -96,5 +96,9 @@ class VehicleCropMathTest {
         assertEquals(0, crop.top)
         assertEquals(1920, crop.left + crop.width)
         assertEquals(1440, crop.top + crop.height)
+        assertEquals(0, selection.normalizedVehicleBox.xmin)
+        assertEquals(0, selection.normalizedVehicleBox.ymin)
+        assertEquals(1000, selection.normalizedVehicleBox.xmax)
+        assertEquals(1000, selection.normalizedVehicleBox.ymax)
     }
 }
