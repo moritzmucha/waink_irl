@@ -27,10 +27,8 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -79,7 +77,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -803,25 +803,23 @@ fun VehicleHudCard(
         color = HudColors.GlassBackdrop,
         border = BorderStroke(1.2.dp, accent.copy(alpha = 0.72f))
     ) {
-        Row(modifier = Modifier.height(IntrinsicSize.Min)) {
-            // Left neon rarity accent stripe
-            Box(
-                modifier = Modifier
-                    .width(6.dp)
-                    .fillMaxHeight()
-                    .background(
-                        Brush.verticalGradient(
+        // Draw left rarity accent stripe directly via drawBehind instead of wrapping in
+        // Row(Modifier.height(IntrinsicSize.Min)), which underestimates wrapped FlowRow heights
+        // and squashes the bottom action buttons when spec chips wrap onto a second line.
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .drawBehind {
+                    drawRect(
+                        brush = Brush.verticalGradient(
                             colors = listOf(accent, accent.copy(alpha = 0.35f))
-                        )
+                        ),
+                        size = Size(6.dp.toPx(), size.height)
                     )
-            )
-
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+                }
+                .padding(start = 22.dp, end = 16.dp, top = 14.dp, bottom = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
                 // Header Telemetry Strip: Vehicle Type + Year + Rarity Stars + Confidence/Latency
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1148,7 +1146,6 @@ fun VehicleHudCard(
                         }
                     }
                 }
-            }
         }
     }
 }
