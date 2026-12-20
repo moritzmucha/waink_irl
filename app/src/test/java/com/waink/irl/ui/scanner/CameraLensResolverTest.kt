@@ -119,4 +119,46 @@ class CameraLensResolverTest {
         assertEquals(CameraFlashMode.OFF, CameraFlashMode.fromWire("OFF"))
         assertEquals(CameraFlashMode.AUTO, CameraFlashMode.fromWire(null))
     }
+
+    @Test
+    fun computeZoomIndicatorCenterPx_alignsToStopsAndInterpolatesLogarithmically() {
+        val system = CameraLensResolver.buildZoomSystem(
+            listOf(
+                DiscoveredBackCamera(
+                    cameraId = "0",
+                    isPrimaryBack = true,
+                    minZoomRatio = 0.5f,
+                    maxZoomRatio = 10.0f,
+                    equiv35mmFocalLength = 24f,
+                    physicalSubCameraEquiv35mm = listOf(12f, 24f, 120f) // 0.5x, 1x, 2x, 5x
+                )
+            )
+        )
+        val centers = listOf(25f, 75f, 125f, 175f)
+        val barWidth = 200f
+
+        // Exact alignment at each optical stop
+        assertEquals(25f, CameraLensResolver.computeZoomIndicatorCenterPx(0.5f, system, centers, barWidth), 0.01f)
+        assertEquals(75f, CameraLensResolver.computeZoomIndicatorCenterPx(1.0f, system, centers, barWidth), 0.01f)
+        assertEquals(125f, CameraLensResolver.computeZoomIndicatorCenterPx(2.0f, system, centers, barWidth), 0.01f)
+        assertEquals(175f, CameraLensResolver.computeZoomIndicatorCenterPx(5.0f, system, centers, barWidth), 0.01f)
+
+        // Geometric midpoint between 1x and 2x (sqrt(2) ~= 1.414) lands halfway between centers[1] and centers[2]
+        assertEquals(100f, CameraLensResolver.computeZoomIndicatorCenterPx(1.4142f, system, centers, barWidth), 0.5f)
+
+        // Digital zoom beyond highest optical stop slides smoothly toward bar right edge
+        val pastFive = CameraLensResolver.computeZoomIndicatorCenterPx(7.0f, system, centers, barWidth)
+        assertTrue(pastFive > 175f && pastFive < 200f)
+        assertEquals(200f, CameraLensResolver.computeZoomIndicatorCenterPx(10.0f, system, centers, barWidth), 0.01f)
+    }
+
+    @Test
+    fun computeZoomIndicatorCenterPx_singleLensSlidesRightFromCenter() {
+        val system = CameraZoomSystem.FALLBACK_SINGLE_LENS // [1x], range 1.0..4.0
+        val centers = listOf(30f)
+
+        assertEquals(30f, CameraLensResolver.computeZoomIndicatorCenterPx(1.0f, system, centers, 60f, 48f), 0.01f)
+        assertEquals(54f, CameraLensResolver.computeZoomIndicatorCenterPx(2.0f, system, centers, 60f, 48f), 0.01f)
+        assertEquals(78f, CameraLensResolver.computeZoomIndicatorCenterPx(4.0f, system, centers, 60f, 48f), 0.01f)
+    }
 }

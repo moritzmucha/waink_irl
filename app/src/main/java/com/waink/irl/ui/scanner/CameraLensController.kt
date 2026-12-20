@@ -13,6 +13,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.ln
 import kotlin.math.roundToInt
 
 /**
@@ -325,6 +326,80 @@ object CameraLensResolver {
         } else {
             String.format(Locale.US, "%.1f×", roundedTenth)
         }
+    }
+
+    /**
+     * Computes the horizontal anchor (in pixels, relative to the lens pill bar's left edge) for
+     * the sliding zoom readout above the lens pills:
+     * - Aligns directly over each optical pill center at its exact stop.
+     * - Interpolates logarithmically between adjacent stops (matching multiplicative zoom).
+     * - Slides smoothly toward the bar edge beyond the outermost stops (or across
+     *   [singleLensTravelPx] on single-lens devices).
+     */
+    internal fun computeZoomIndicatorCenterPx(
+        currentZoom: Float,
+        system: CameraZoomSystem,
+        pillCentersPx: List<Float>,
+        barWidthPx: Float,
+        singleLensTravelPx: Float = 48f
+    ): Float {
+        val lenses = system.lenses
+        if (lenses.isEmpty() || pillCentersPx.size != lenses.size) return barWidthPx / 2f
+
+        val minZ = system.minVirtualZoom.coerceAtLeast(0.05f)
+        val maxZ = system.maxVirtualZoom.coerceAtLeast(minZ)
+        val z = currentZoom.coerceIn(minZ, maxZ)
+
+        if (lenses.size == 1) {
+            val stop = lenses[0].virtualZoomFactor.coerceAtLeast(0.05f)
+            val center = pillCentersPx[0]
+            return when {
+                z >= stop -> {
+                    if (maxZ <= stop + 0.001f) center
+                    else center + logFraction(z, stop, maxZ) * singleLensTravelPx
+                }
+                else -> {
+                    if (stop <= minZ + 0.001f) center
+                    else center - (1f - logFraction(z, minZ, stop)) * singleLensTravelPx
+                }
+            }
+        }
+
+        val firstStop = lenses.first().virtualZoomFactor.coerceAtLeast(0.05f)
+        val lastStop = lenses.last().virtualZoomFactor.coerceAtLeast(0.05f)
+
+        if (z <= firstStop) {
+            return if (firstStop <= minZ + 0.001f) {
+                pillCentersPx.first()
+            } else {
+                logFraction(z, minZ, firstStop) * pillCentersPx.first()
+            }
+        }
+        if (z >= lastStop) {
+            return if (maxZ <= lastStop + 0.001f) {
+                pillCentersPx.last()
+            } else {
+                val tailPx = (barWidthPx - pillCentersPx.last()).coerceAtLeast(0f)
+                pillCentersPx.last() + logFraction(z, lastStop, maxZ) * tailPx
+            }
+        }
+
+        for (i in 0 until lenses.lastIndex) {
+            val z0 = lenses[i].virtualZoomFactor.coerceAtLeast(0.05f)
+            val z1 = lenses[i + 1].virtualZoomFactor.coerceAtLeast(z0)
+            if (z <= z1) {
+                val t = logFraction(z, z0, z1)
+                return pillCentersPx[i] + t * (pillCentersPx[i + 1] - pillCentersPx[i])
+            }
+        }
+        return pillCentersPx.last()
+    }
+
+    private fun logFraction(value: Float, start: Float, end: Float): Float {
+        if (end <= start + 0.0001f) return 0f
+        val num = ln((value.coerceIn(start, end) / start).toDouble())
+        val den = ln((end / start).toDouble())
+        return if (den <= 0.0) 0f else (num / den).toFloat().coerceIn(0f, 1f)
     }
 
     private fun resolveMainFocalLength(primary: DiscoveredBackCamera): Float? {

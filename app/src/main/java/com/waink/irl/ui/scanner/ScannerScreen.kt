@@ -29,10 +29,15 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.EaseIn
+import androidx.compose.animation.core.EaseOut
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -82,20 +87,29 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -134,6 +148,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @Composable
 fun ScannerScreen(
@@ -1247,38 +1263,158 @@ private fun CameraLensSwitcherBar(
     onSelectLens: (CameraLensOption) -> Unit,
     onCancelLiveLock: () -> Unit
 ) {
+    val lenses = zoomHud.system.lenses
+    val currentZoom = zoomHud.tenths / 10f
+    val currentLabel = CameraLensResolver.formatZoomLabel(currentZoom)
+    val isStandardLensZoom = lenses.any { (it.virtualZoomFactor * 10f).roundToInt() == zoomHud.tenths }
+    var lastNonStandardLabel by remember { mutableStateOf(currentLabel) }
+    if (!isStandardLensZoom) {
+        lastNonStandardLabel = currentLabel
+    }
+    val displayedLabel = if (isStandardLensZoom) lastNonStandardLabel else currentLabel
+    val density = LocalDensity.current
+    val rowPaddingPx = with(density) { 6.dp.toPx() }
+    val singleLensTravelPx = with(density) { 48.dp.toPx() }
+    val indicatorGapPx = with(density) { 4.dp.roundToPx() }
+
+    val measuredCenters = remember(lenses) {
+        mutableStateListOf<Float>().apply { repeat(lenses.size) { add(-1f) } }
+    }
+    var barWidthPx by remember { mutableFloatStateOf(0f) }
+    val allMeasured = measuredCenters.size == lenses.size && measuredCenters.all { it >= 0f }
+
+    val targetCenterPx = if (barWidthPx > 0f && allMeasured) {
+        CameraLensResolver.computeZoomIndicatorCenterPx(
+            currentZoom = currentZoom,
+            system = zoomHud.system,
+            pillCentersPx = measuredCenters,
+            barWidthPx = barWidthPx,
+            singleLensTravelPx = singleLensTravelPx
+        )
+    } else {
+        0f
+    }
+
+    val indicatorCenter = remember { Animatable(0f) }
+    var hasInitializedIndicator by remember(lenses) { mutableStateOf(false) }
+    val showReadout = hasInitializedIndicator && !isStandardLensZoom
+    val readoutAlpha by animateFloatAsState(
+        targetValue = if (showReadout) 1f else 0f,
+        animationSpec = tween(
+            durationMillis = if (showReadout) 100 else 250,
+            easing = if (showReadout) EaseOut else EaseIn
+        ),
+        label = "zoomReadoutAlpha"
+    )
+    LaunchedEffect(targetCenterPx, barWidthPx, allMeasured, isStandardLensZoom, readoutAlpha == 0f) {
+        if (barWidthPx <= 0f || !allMeasured) return@LaunchedEffect
+        if (!hasInitializedIndicator) {
+            indicatorCenter.snapTo(targetCenterPx)
+            hasInitializedIndicator = true
+        } else if (isStandardLensZoom) {
+            // Fade the previous non-standard readout out in place; once invisible, park at the
+            // active lens stop so the next pinch slides smoothly out from that pill.
+            if (readoutAlpha == 0f) {
+                indicatorCenter.snapTo(targetCenterPx)
+            }
+        } else {
+            indicatorCenter.animateTo(
+                targetValue = targetCenterPx,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = 1200f
+                )
+            )
+        }
+    }
+
     Row(
-        verticalAlignment = Alignment.CenterVertically,
+        verticalAlignment = Alignment.Bottom,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Surface(
-            shape = CutCornerShape(topStart = 10.dp, bottomEnd = 10.dp),
-            color = HudColors.GlassBackdrop,
-            border = BorderStroke(1.dp, HudColors.HairlineBorder)
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                val currentLabel = CameraLensResolver.formatZoomLabel(zoomHud.tenths / 10f)
-                zoomHud.system.lenses.forEach { lens ->
-                    val isSelected = lens.id == zoomHud.lens.id
-                    val displayLabel = if (isSelected) currentLabel else lens.label
+        Layout(
+            content = {
+                // Sliding current zoom readout directly above the lens pills (shown only off standard stops)
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.alpha(readoutAlpha)
+                ) {
                     Surface(
-                        modifier = Modifier.clickable { onSelectLens(lens) },
-                        shape = RoundedCornerShape(6.dp),
-                        color = if (isSelected) HudColors.CashEmerald.copy(alpha = 0.22f) else Color.Transparent,
-                        border = if (isSelected) BorderStroke(1.dp, HudColors.CashEmerald) else null
+                        shape = RoundedCornerShape(5.dp),
+                        color = HudColors.GlassBackdrop,
+                        border = BorderStroke(1.dp, HudColors.CashEmerald.copy(alpha = 0.72f))
                     ) {
                         Text(
-                            text = displayLabel,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = if (isSelected) HudColors.CashEmerald else HudColors.TextSecondary,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            text = displayedLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = HudColors.CashEmerald,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                         )
                     }
+                    Canvas(modifier = Modifier.size(width = 8.dp, height = 4.dp)) {
+                        val pointer = Path().apply {
+                            moveTo(0f, 0f)
+                            lineTo(size.width, 0f)
+                            lineTo(size.width / 2f, size.height)
+                            close()
+                        }
+                        drawPath(pointer, color = HudColors.CashEmerald.copy(alpha = 0.85f))
+                    }
                 }
+
+                // Fixed optical lens selection pills (labels stay intact while zooming)
+                Surface(
+                    modifier = Modifier.onSizeChanged { barWidthPx = it.width.toFloat() },
+                    shape = CutCornerShape(topStart = 10.dp, bottomEnd = 10.dp),
+                    color = HudColors.GlassBackdrop,
+                    border = BorderStroke(1.dp, HudColors.HairlineBorder)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        lenses.forEachIndexed { index, lens ->
+                            val isSelected = lens.id == zoomHud.lens.id
+                            Surface(
+                                modifier = Modifier
+                                    .onPlaced { coords ->
+                                        val center = rowPaddingPx + coords.positionInParent().x + coords.size.width / 2f
+                                        if (index < measuredCenters.size && abs(measuredCenters[index] - center) > 0.5f) {
+                                            measuredCenters[index] = center
+                                        }
+                                    }
+                                    .clickable { onSelectLens(lens) },
+                                shape = RoundedCornerShape(6.dp),
+                                color = if (isSelected) HudColors.CashEmerald.copy(alpha = 0.22f) else Color.Transparent,
+                                border = if (isSelected) BorderStroke(1.dp, HudColors.CashEmerald) else null
+                            ) {
+                                Text(
+                                    text = lens.label,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (isSelected) HudColors.CashEmerald else HudColors.TextSecondary,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        ) { measurables, constraints ->
+            val pillsPlaceable = measurables[1].measure(constraints)
+            val readoutPlaceable = measurables[0].measure(constraints.copy(minWidth = 0, minHeight = 0))
+            val totalHeight = readoutPlaceable.height + indicatorGapPx + pillsPlaceable.height
+            layout(pillsPlaceable.width, totalHeight) {
+                val centerX = if (hasInitializedIndicator) indicatorCenter.value else pillsPlaceable.width / 2f
+                readoutPlaceable.placeRelative(
+                    x = (centerX - readoutPlaceable.width / 2f).roundToInt(),
+                    y = 0
+                )
+                pillsPlaceable.placeRelative(
+                    x = 0,
+                    y = readoutPlaceable.height + indicatorGapPx
+                )
             }
         }
 
