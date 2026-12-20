@@ -48,6 +48,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DirectionsBoat
 import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.Flight
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.Public
@@ -141,6 +142,38 @@ fun HudCloseButton(
                 tint = HudColors.TextPrimary
             )
         }
+    }
+}
+
+/**
+ * Shared HUD-styled top-right action pair ("[ i ] [ X ]") for photo/result screens, keeping
+ * file & EXIF inspection separate from the vehicle recognition HUD card.
+ */
+@Composable
+fun HudTopOverlayActions(
+    onInfoClick: () -> Unit,
+    onCloseClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Surface(
+            shape = CutCornerShape(8.dp),
+            color = HudColors.GlassBackdrop,
+            border = BorderStroke(1.dp, HudColors.HairlineBorder)
+        ) {
+            IconButton(onClick = onInfoClick) {
+                Icon(
+                    imageVector = Icons.Default.Info,
+                    contentDescription = "File and EXIF info",
+                    tint = HudColors.TextPrimary
+                )
+            }
+        }
+        HudCloseButton(onClick = onCloseClick)
     }
 }
 

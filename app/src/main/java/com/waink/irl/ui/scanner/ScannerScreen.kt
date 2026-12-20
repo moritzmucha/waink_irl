@@ -129,9 +129,10 @@ import com.waink.irl.ui.components.LiveReticleOverlay
 import com.waink.irl.ui.components.ScanningRadarOverlay
 import com.waink.irl.ui.components.TargetReticleOverlay
 import com.waink.irl.ui.components.VehicleHudCard
-import com.waink.irl.ui.components.HudCloseButton
+import com.waink.irl.ui.components.HudTopOverlayActions
 import com.waink.irl.ui.components.MarketLocaleBottomSheet
 import com.waink.irl.ui.components.MoveToBinConfirmDialog
+import com.waink.irl.ui.components.PhotoFileInfoBottomSheet
 import com.waink.irl.ui.components.ReappraiseConfirmDialog
 import com.waink.irl.ui.components.SwipeableHudCardContainer
 import com.waink.irl.ui.components.VehiclePhotoBackdrop
@@ -230,6 +231,7 @@ fun ScannerScreen(
         derivedStateOf { liveTracking.previewVersion == previewVersion }
     }
     var showLocaleSheet by remember { mutableStateOf(false) }
+    var showFileInfoSheet by remember { mutableStateOf(false) }
     var showReappraiseConfirm by remember { mutableStateOf(false) }
     var showMoveToBinConfirm by remember { mutableStateOf(false) }
     var isResultCardCollapsed by remember { mutableStateOf(false) }
@@ -237,6 +239,7 @@ fun ScannerScreen(
     LaunchedEffect(phase) {
         if (phase !is ScannerPhase.ResultReady) {
             isResultCardCollapsed = false
+            showFileInfoSheet = false
             showMoveToBinConfirm = false
         }
     }
@@ -520,10 +523,11 @@ fun ScannerScreen(
             }
         }
 
-        // 2. Top Layer: Close ("X") button on ResultReady (matching Garage viewer) OR Top HUD Bar
+        // 2. Top Layer: File info ("i") + Close ("X") on ResultReady (matching Garage viewer) OR Top HUD Bar
         if (phase is ScannerPhase.ResultReady) {
-            HudCloseButton(
-                onClick = { viewModel.returnToCamera() },
+            HudTopOverlayActions(
+                onInfoClick = { showFileInfoSheet = true },
+                onCloseClick = { viewModel.returnToCamera() },
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .statusBarsPadding()
@@ -669,6 +673,14 @@ fun ScannerScreen(
                 viewModel.revaluateCurrentPhoto()
             },
             onDismiss = { showReappraiseConfirm = false }
+        )
+    }
+
+    val resultPhaseForInfo = phase as? ScannerPhase.ResultReady
+    if (showFileInfoSheet && resultPhaseForInfo != null) {
+        PhotoFileInfoBottomSheet(
+            photoPath = resultPhaseForInfo.photoPath,
+            onDismiss = { showFileInfoSheet = false }
         )
     }
 

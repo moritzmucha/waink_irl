@@ -51,6 +51,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -71,9 +72,11 @@ import com.waink.irl.data.preferences.AppSettings
 import com.waink.irl.domain.model.MarketCurrency
 import com.waink.irl.domain.model.MarketRegion
 import com.waink.irl.domain.model.VehicleSighting
-import com.waink.irl.ui.components.HudCloseButton
+import com.waink.irl.ui.components.HudTopOverlayActions
 import com.waink.irl.ui.components.MarketLocaleBottomSheet
 import com.waink.irl.ui.components.MoveToBinConfirmDialog
+import com.waink.irl.ui.components.PhotoFileInfoBottomSheet
+import com.waink.irl.ui.components.PhotoFileInfoFormatter
 import com.waink.irl.ui.components.ReappraiseConfirmDialog
 import com.waink.irl.ui.components.ScanningRadarOverlay
 import com.waink.irl.ui.components.SwipeableHudCardContainer
@@ -84,6 +87,8 @@ import com.waink.irl.ui.components.rememberPhotoAspectRatio
 import com.waink.irl.ui.components.vehicleTypeIcon
 import com.waink.irl.ui.theme.HudColors
 import com.waink.irl.ui.theme.rarityAccentColor
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -105,6 +110,16 @@ fun GarageScreen(
     var pendingPermanentDelete by remember { mutableStateOf<VehicleSighting?>(null) }
     var showEmptyBinConfirm by remember { mutableStateOf(false) }
 
+    val binnedPaths = remember(binnedSightings) { binnedSightings.map { it.photoPath }.distinct() }
+    val binFileSizesByPath by produceState<Map<String, Long>>(initialValue = emptyMap(), key1 = binnedPaths) {
+        value = withContext(Dispatchers.IO) {
+            binnedPaths.associateWith { path ->
+                runCatching { File(path).takeIf { it.exists() }?.length() ?: 0L }.getOrDefault(0L)
+            }
+        }
+    }
+    val binTotalBytes = remember(binFileSizesByPath) { binFileSizesByPath.values.sum() }
+
     BackHandler(enabled = isViewingBin && openedBinnedSighting == null) {
         isViewingBin = false
     }
@@ -124,6 +139,8 @@ fun GarageScreen(
         if (isViewingBin) {
             GarageBinView(
                 binnedSightings = binnedSightings,
+                totalBytesToDelete = binTotalBytes,
+                fileSizesByPath = binFileSizesByPath,
                 onBackToGarage = { isViewingBin = false },
                 onInspect = { openedBinnedSighting = it },
                 onRestore = { viewModel.restoreFromBin(it) },
@@ -394,6 +411,10 @@ fun GarageScreen(
     }
 
     pendingPermanentDelete?.let { sighting ->
+        val sizeSuffix = binFileSizesByPath[sighting.photoPath]
+            ?.takeIf { it > 0L }
+            ?.let { " (${PhotoFileInfoFormatter.formatByteSize(it)})" }
+            .orEmpty()
         AlertDialog(
             onDismissRequest = { pendingPermanentDelete = null },
             containerColor = HudColors.SurfaceDark,
@@ -402,7 +423,7 @@ fun GarageScreen(
             title = { Text("Delete permanently?") },
             text = {
                 Text(
-                    "Permanently delete ${sighting.recognition.make} ${sighting.recognition.fullModelTitle} and its saved photo? This cannot be undone."
+                    "Permanently delete ${sighting.recognition.make} ${sighting.recognition.fullModelTitle} and its saved photo$sizeSuffix? This cannot be undone."
                 )
             },
             confirmButton = {
@@ -427,6 +448,7 @@ fun GarageScreen(
     }
 
     if (showEmptyBinConfirm) {
+        val totalSizeLabel = PhotoFileInfoFormatter.formatByteSize(binTotalBytes)
         AlertDialog(
             onDismissRequest = { showEmptyBinConfirm = false },
             containerColor = HudColors.SurfaceDark,
@@ -435,7 +457,7 @@ fun GarageScreen(
             title = { Text("Empty Bin?") },
             text = {
                 Text(
-                    "Permanently delete all ${binnedSightings.size} binned sightings and their saved photos? This cannot be undone."
+                    "Permanently delete all ${binnedSightings.size} binned sightings ($totalSizeLabel) and their saved photos? This cannot be undone."
                 )
             },
             confirmButton = {
@@ -461,6 +483,8 @@ fun GarageScreen(
 @Composable
 private fun GarageBinView(
     binnedSightings: List<VehicleSighting>,
+    totalBytesToDelete: Long,
+    fileSizesByPath: Map<String, Long>,
     onBackToGarage: () -> Unit,
     onInspect: (VehicleSighting) -> Unit,
     onRestore: (VehicleSighting) -> Unit,
@@ -556,16 +580,38 @@ private fun GarageBinView(
                 }
             } else {
                 Surface(
-                    shape = CutCornerShape(topStart = 10.dp, bottomEnd = 10.dp),
+                    shape = CutCornerShape(topStart = 12.dp, bottomEnd = 12.dp),
                     color = HudColors.SurfaceDark,
                     border = BorderStroke(1.dp, HudColors.HairlineBorder)
                 ) {
-                    Text(
-                        text = "Sightings in the Bin are automatically and permanently deleted 30 days after removal.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = HudColors.TextSecondary,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
-                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            StatBlock(
+                                label = "BINNED",
+                                value = binnedSightings.size.toString(),
+                                color = HudColors.TextPrimary
+                            )
+                            StatBlock(
+                                label = "TO BE DELETED",
+                                value = PhotoFileInfoFormatter.formatByteSize(totalBytesToDelete),
+                                color = HudColors.AlertCrimson
+                            )
+                        }
+                        Text(
+                            text = "Sightings in the Bin are automatically and permanently deleted 30 days after removal.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = HudColors.TextSecondary
+                        )
+                    }
                 }
 
                 LazyColumn(
@@ -580,6 +626,7 @@ private fun GarageBinView(
                         BinnedSightingRow(
                             sighting = sighting,
                             daysRemaining = daysLeft,
+                            fileSizeBytes = fileSizesByPath[sighting.photoPath] ?: 0L,
                             onClick = { onInspect(sighting) },
                             onRestore = { onRestore(sighting) },
                             onPermanentDelete = { onRequestPermanentDelete(sighting) }
@@ -595,6 +642,7 @@ private fun GarageBinView(
 private fun BinnedSightingRow(
     sighting: VehicleSighting,
     daysRemaining: Int,
+    fileSizeBytes: Long,
     onClick: () -> Unit,
     onRestore: () -> Unit,
     onPermanentDelete: () -> Unit
@@ -606,6 +654,11 @@ private fun BinnedSightingRow(
         else -> HudColors.TextMuted
     }
     val expiryLabel = if (daysRemaining <= 0) "EXPIRING SOON" else "${daysRemaining}D LEFT"
+    val metaLabel = if (fileSizeBytes > 0L) {
+        "${PhotoFileInfoFormatter.formatByteSize(fileSizeBytes)} • $expiryLabel"
+    } else {
+        expiryLabel
+    }
 
     Surface(
         modifier = Modifier
@@ -671,7 +724,7 @@ private fun BinnedSightingRow(
                         color = HudColors.TextSecondary
                     )
                     Text(
-                        text = expiryLabel,
+                        text = metaLabel,
                         style = MaterialTheme.typography.labelSmall,
                         color = expiryColor
                     )
@@ -720,6 +773,7 @@ private fun BinnedSightingPreviewOverlay(
             SightingRepository.daysRemainingInBin(it, System.currentTimeMillis())
         } ?: SightingRepository.BIN_RETENTION_DAYS
     }
+    var showFileInfoSheet by remember { mutableStateOf(false) }
 
     Box(
         modifier = Modifier
@@ -743,8 +797,9 @@ private fun BinnedSightingPreviewOverlay(
                 )
         )
 
-        HudCloseButton(
-            onClick = onDismiss,
+        HudTopOverlayActions(
+            onInfoClick = { showFileInfoSheet = true },
+            onCloseClick = onDismiss,
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .statusBarsPadding()
@@ -838,6 +893,13 @@ private fun BinnedSightingPreviewOverlay(
                 }
             }
         }
+    }
+
+    if (showFileInfoSheet) {
+        PhotoFileInfoBottomSheet(
+            photoPath = sighting.photoPath,
+            onDismiss = { showFileInfoSheet = false }
+        )
     }
 }
 
@@ -1003,6 +1065,7 @@ private fun SightingDetailPagerOverlay(
     var isCardCollapsed by remember { mutableStateOf(false) }
     var pendingReappraiseSighting by remember { mutableStateOf<VehicleSighting?>(null) }
     var localeSheetSighting by remember { mutableStateOf<VehicleSighting?>(null) }
+    var fileInfoPhotoPath by remember { mutableStateOf<String?>(null) }
 
     Box(
         modifier = Modifier
@@ -1116,12 +1179,25 @@ private fun SightingDetailPagerOverlay(
             }
         }
 
-        HudCloseButton(
-            onClick = onDismiss,
+        HudTopOverlayActions(
+            onInfoClick = {
+                val active = sightings.getOrNull(pagerState.currentPage.coerceIn(0, sightings.lastIndex))
+                if (active != null) {
+                    fileInfoPhotoPath = active.photoPath
+                }
+            },
+            onCloseClick = onDismiss,
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .statusBarsPadding()
                 .padding(16.dp)
+        )
+    }
+
+    fileInfoPhotoPath?.let { path ->
+        PhotoFileInfoBottomSheet(
+            photoPath = path,
+            onDismiss = { fileInfoPhotoPath = null }
         )
     }
 
