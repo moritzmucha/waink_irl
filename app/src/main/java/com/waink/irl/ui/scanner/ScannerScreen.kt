@@ -4,7 +4,10 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import android.os.SystemClock
+import android.util.Log
 import android.util.Size
+import android.view.Choreographer
 import android.view.OrientationEventListener
 import android.view.Surface
 import androidx.activity.compose.BackHandler
@@ -19,6 +22,7 @@ import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.MeteringPointFactory
 import androidx.camera.core.Preview
 import androidx.camera.core.SurfaceOrientedMeteringPointFactory
+import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -35,8 +39,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -75,8 +80,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -125,11 +131,9 @@ import kotlinx.coroutines.delay
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.math.abs
-import kotlin.math.max
-import kotlin.math.min
 
 @Composable
 fun ScannerScreen(
@@ -187,16 +191,27 @@ fun ScannerScreen(
     }
 
     val flashMode = settings.cameraFlashMode
-    var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
-    var boundCamera by remember { mutableStateOf<Camera?>(null) }
-    var previewMeteringFactory by remember { mutableStateOf<MeteringPointFactory?>(null) }
+    var boundPreview by remember { mutableStateOf<BoundPreview?>(null) }
     var tapFocusFeedback by remember { mutableStateOf<TapFocusFeedback?>(null) }
-    var zoomSystem by remember { mutableStateOf(CameraZoomSystem.FALLBACK_SINGLE_LENS) }
-    var activeLens by remember { mutableStateOf(CameraZoomSystem.FALLBACK_SINGLE_LENS.defaultLens) }
-    var boundCameraId by remember { mutableStateOf<String?>(null) }
-    var virtualZoom by remember { mutableFloatStateOf(1.0f) }
-    var targetNativeZoom by remember { mutableFloatStateOf(1.0f) }
-    var lastNotifiedLiveZoom by remember { mutableFloatStateOf(1.0f) }
+    var zoomHud by remember(viewModel) { mutableStateOf<ZoomHud?>(null) }
+    var previewVersion by remember { mutableLongStateOf(0L) }
+    val zoom = remember(viewModel) {
+        val choreographer = Choreographer.getInstance()
+        ScannerZoomController(
+            postFrame = { apply -> choreographer.postFrameCallback { apply(SystemClock.uptimeMillis()) } },
+            onHudChanged = { zoomHud = it },
+            onPreviewChanged = { version, significant ->
+                previewVersion = version
+                tapFocusFeedback = null
+                if (significant) viewModel.onLensOrZoomChanged()
+            },
+            minSubmitIntervalMs = 24L
+        )
+    }
+    // Only invalidate the overlay when its coordinates become stale or fresh.
+    val trackingIsCurrent by remember {
+        derivedStateOf { liveTracking.previewVersion == previewVersion }
+    }
     var showLocaleSheet by remember { mutableStateOf(false) }
     var showReappraiseConfirm by remember { mutableStateOf(false) }
     var showMoveToBinConfirm by remember { mutableStateOf(false) }
@@ -219,54 +234,14 @@ fun ScannerScreen(
         viewModel.returnToCamera()
     }
 
-    var hasDiscoveredLenses by remember { mutableStateOf(false) }
-
-    // Keep ImageCapture flash mode synced with persisted preference
-    LaunchedEffect(imageCapture, flashMode) {
-        imageCapture?.flashMode = flashMode.toCameraXFlashMode()
+    LaunchedEffect(boundPreview, flashMode) {
+        boundPreview?.capture?.flashMode = flashMode.toCameraXFlashMode()
     }
 
-    // Apply zoom ratio whenever the bound camera or desired native zoom changes
-    LaunchedEffect(boundCamera, targetNativeZoom) {
-        val cam = boundCamera ?: return@LaunchedEffect
-        val range = cam.cameraInfo.zoomState.value
-        val clamped = if (range != null) {
-            targetNativeZoom.coerceIn(range.minZoomRatio, range.maxZoomRatio)
-        } else {
-            targetNativeZoom
-        }
-        cam.cameraControl.setZoomRatio(clamped)
-    }
+    fun currentPreview() = boundPreview?.takeIf { zoom.hasMatchingCamera }
 
-    fun applyCameraBindingIfNeeded(targetCameraId: String?) {
-        val effectiveCurrentId = boundCameraId ?: zoomSystem.primaryCameraId
-        if (targetCameraId != effectiveCurrentId) {
-            boundCameraId = targetCameraId
-        }
-    }
-
-    fun selectLens(lens: CameraLensOption) {
-        val changed = lens.id != activeLens.id || abs(virtualZoom - lens.virtualZoomFactor) >= 0.15f
-        activeLens = lens
-        virtualZoom = lens.virtualZoomFactor
-        targetNativeZoom = lens.targetNativeZoomRatio
-        lastNotifiedLiveZoom = lens.virtualZoomFactor
-        applyCameraBindingIfNeeded(lens.cameraId)
-        if (changed) {
-            viewModel.onLensOrZoomChanged()
-        }
-    }
-
-    val latestZoomSystem by rememberUpdatedState(zoomSystem)
-    val latestActiveLens by rememberUpdatedState(activeLens)
-    val latestVirtualZoom by rememberUpdatedState(virtualZoom)
-    val latestNotifiedLiveZoom by rememberUpdatedState(lastNotifiedLiveZoom)
-    val latestBoundCameraId by rememberUpdatedState(boundCameraId)
     val latestPhase by rememberUpdatedState(phase)
     val latestCaptureMode by rememberUpdatedState(settings.captureMode)
-    val latestImageCapture by rememberUpdatedState(imageCapture)
-    val latestBoundCamera by rememberUpdatedState(boundCamera)
-    val latestMeteringFactory by rememberUpdatedState(previewMeteringFactory)
     val latestHasCameraPermission by rememberUpdatedState(hasCameraPermission)
 
     fun triggerShutterCapture() {
@@ -274,7 +249,7 @@ fun ScannerScreen(
         if (latestCaptureMode == CaptureMode.LIVE && viewModel.captureOrOpenActiveLiveTrack()) {
             return
         }
-        val capture = latestImageCapture ?: return
+        val capture = currentPreview()?.capture ?: return
         val tempFile = File(context.cacheDir, "capture_${System.currentTimeMillis()}.jpg")
         val outputOptions = ImageCapture.OutputFileOptions.Builder(tempFile).build()
         capture.takePicture(
@@ -297,7 +272,7 @@ fun ScannerScreen(
 
     fun triggerCenterAutofocus(): Boolean {
         if (!latestHasCameraPermission || latestPhase !is ScannerPhase.CameraReady) return false
-        val camera = latestBoundCamera ?: return false
+        val camera = currentPreview()?.camera ?: return false
         val point = SurfaceOrientedMeteringPointFactory(1f, 1f).createPoint(0.50f, 0.47f)
         val action = FocusMeteringAction.Builder(point)
             .setAutoCancelDuration(3, TimeUnit.SECONDS)
@@ -308,20 +283,18 @@ fun ScannerScreen(
 
     fun triggerTapFocus(offset: Offset, containerWidth: Float, containerHeight: Float) {
         if (!latestHasCameraPermission || latestPhase !is ScannerPhase.CameraReady) return
-        val camera = latestBoundCamera
-        if (camera != null && containerWidth > 0f && containerHeight > 0f) {
-            val point = latestMeteringFactory?.createPoint(offset.x, offset.y)
-                ?: SurfaceOrientedMeteringPointFactory(containerWidth, containerHeight)
-                    .createPoint(offset.x, offset.y)
+        val preview = currentPreview() ?: return
+        if (containerWidth > 0f && containerHeight > 0f) {
+            val point = preview.meteringFactory.createPoint(offset.x, offset.y)
             val action = FocusMeteringAction.Builder(
                 point,
                 FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
             )
                 .setAutoCancelDuration(3, TimeUnit.SECONDS)
                 .build()
-            camera.cameraControl.startFocusAndMetering(action)
+            preview.camera.cameraControl.startFocusAndMetering(action)
         }
-        val switchedToVehicle = if (latestCaptureMode == CaptureMode.LIVE) {
+        val switchedToVehicle = if (latestCaptureMode == CaptureMode.LIVE && trackingIsCurrent) {
             viewModel.onTapLivePreview(
                 tapX = offset.x,
                 tapY = offset.y,
@@ -370,87 +343,82 @@ fun ScannerScreen(
                 if (hasCameraPermission) {
                     CameraPreviewLayer(
                         flashMode = flashMode.toCameraXFlashMode(),
-                        cameraIdToBind = boundCameraId,
-                        initialNativeZoomRatio = targetNativeZoom,
+                        cameraIdToBind = zoomHud?.cameraOverride,
+                        zoom = zoom,
                         liveAnalysisEnabled = settings.captureMode == CaptureMode.LIVE,
                         liveTargetHeightPx = settings.latencyProfile.liveStreamTargetHeightPx,
-                        onLiveFrame = { uprightBitmap, previewAspectRatio, rotationToPreviewDeg ->
+                        onLiveFrame = { bitmap, aspectRatio, rotation, version ->
                             viewModel.processLiveAnalysisFrame(
-                                uprightBitmap = uprightBitmap,
-                                previewFrameAspectRatio = previewAspectRatio,
-                                rotationToPreviewDegrees = rotationToPreviewDeg
+                                uprightBitmap = bitmap,
+                                previewFrameAspectRatio = aspectRatio,
+                                rotationToPreviewDegrees = rotation,
+                                previewVersion = version,
+                                isCurrent = { zoom.analysisVersion(SystemClock.uptimeMillis()) == version }
                             )
                         },
-                        onZoomSystemDiscovered = { discovered ->
-                            if (!hasDiscoveredLenses) {
-                                hasDiscoveredLenses = true
-                                zoomSystem = discovered
-                                val def = discovered.defaultLens
-                                activeLens = def
-                                virtualZoom = def.virtualZoomFactor
-                                targetNativeZoom = def.targetNativeZoomRatio
-                                lastNotifiedLiveZoom = def.virtualZoomFactor
-                            }
-                        },
-                        onCameraBound = { camera, capture, meteringFactory ->
-                            boundCamera = camera
-                            imageCapture = capture
-                            previewMeteringFactory = meteringFactory
-                        },
+                        onCameraBound = { boundPreview = it },
+                        onCameraError = { viewModel.onCaptureFailed(it) },
                         modifier = Modifier.fillMaxSize()
                     )
-                    // Pinch-to-zoom & tap-to-focus / smart tap-to-switch layer above PreviewView
+                    // Unified zero-slop pinch-to-zoom & tap-to-focus / smart tap-to-switch layer
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .pointerInput(Unit) {
-                                detectTransformGestures { _, _, zoomChange, _ ->
-                                    if (zoomChange == 1f) return@detectTransformGestures
-                                    val system = latestZoomSystem
-                                    val desired = latestVirtualZoom * zoomChange
-                                    val resolved = CameraLensResolver.resolveZoom(
-                                        system = system,
-                                        currentLens = latestActiveLens,
-                                        desiredVirtualZoom = desired
-                                    )
-                                    virtualZoom = resolved.displayVirtualZoom
-                                    activeLens = resolved.activeLens
-                                    targetNativeZoom = resolved.nativeZoomRatio
-
-                                    val effectiveCurrentId = latestBoundCameraId ?: system.primaryCameraId
-                                    val cameraSwitched = resolved.cameraIdToBind != effectiveCurrentId
-                                    if (cameraSwitched) {
-                                        boundCameraId = resolved.cameraIdToBind
-                                    } else {
-                                        boundCamera?.cameraControl?.setZoomRatio(resolved.nativeZoomRatio)
+                            .pointerInput(zoom) {
+                                awaitEachGesture {
+                                    val firstDown = awaitFirstDown(requireUnconsumed = false)
+                                    val downPos = firstDown.position
+                                    val tapSlopPx = viewConfiguration.touchSlop
+                                    var wasMultiTouch = false
+                                    var movedBeyondTapSlop = false
+                                    var anyConsumed = firstDown.isConsumed
+                                    var lastUpPos = downPos
+                                    var lastTimeMs = firstDown.uptimeMillis
+                                    try {
+                                        do {
+                                            val event = awaitPointerEvent()
+                                            val changes = event.changes
+                                            if (changes.any { it.isConsumed }) anyConsumed = true
+                                            val pressed = changes.count { it.pressed }
+                                            if (pressed >= 2) {
+                                                wasMultiTouch = true
+                                                if (zoom.pinch(event.calculateZoom(), changes.first().uptimeMillis)) {
+                                                    changes.forEach { it.consume() }
+                                                }
+                                            } else if (wasMultiTouch) {
+                                                zoom.endPinch()
+                                            } else {
+                                                val pointer = changes.first()
+                                                lastUpPos = pointer.position
+                                                lastTimeMs = pointer.uptimeMillis
+                                                if ((lastUpPos - downPos).getDistance() > tapSlopPx) {
+                                                    movedBeyondTapSlop = true
+                                                }
+                                            }
+                                        } while (pressed > 0)
+                                    } finally {
+                                        if (wasMultiTouch) zoom.endPinch()
                                     }
 
-                                    val prevNotified = latestNotifiedLiveZoom.coerceAtLeast(0.1f)
-                                    val zoomShiftRatio = max(resolved.displayVirtualZoom, prevNotified) /
-                                        min(resolved.displayVirtualZoom, prevNotified).coerceAtLeast(0.1f)
-                                    if (cameraSwitched || zoomShiftRatio >= 1.30f) {
-                                        lastNotifiedLiveZoom = resolved.displayVirtualZoom
-                                        viewModel.onLensOrZoomChanged()
+                                    if (!wasMultiTouch && !movedBeyondTapSlop && !anyConsumed &&
+                                        lastTimeMs - firstDown.uptimeMillis <= 350L
+                                    ) {
+                                        triggerTapFocus(
+                                            offset = lastUpPos,
+                                            containerWidth = size.width.toFloat(),
+                                            containerHeight = size.height.toFloat()
+                                        )
                                     }
-                                }
-                            }
-                            .pointerInput(Unit) {
-                                detectTapGestures { offset ->
-                                    triggerTapFocus(
-                                        offset = offset,
-                                        containerWidth = size.width.toFloat(),
-                                        containerHeight = size.height.toFloat()
-                                    )
                                 }
                             }
                     )
                     tapFocusFeedback?.let { feedback ->
                         TapFocusReticle(feedback = feedback)
                     }
-                    TacticalViewfinderCrosshair(
-                        showOuterBrackets = !(settings.captureMode == CaptureMode.LIVE && liveTracking.hasOverlay)
-                    )
-                    if (settings.captureMode == CaptureMode.LIVE && liveTracking.hasOverlay) {
+                    val showTracking = settings.captureMode == CaptureMode.LIVE &&
+                        trackingIsCurrent && liveTracking.hasOverlay
+                    TacticalViewfinderCrosshair(showOuterBrackets = !showTracking)
+                    if (showTracking) {
                         val lockedRecognition = liveTracking.recognition
                         val accent = lockedRecognition?.let { rarityAccentColor(it.rarityTier) }
                             ?: HudColors.ElectricCyan
@@ -584,11 +552,9 @@ fun ScannerScreen(
                     captureMode = settings.captureMode,
                     liveTracking = liveTracking,
                     flashMode = flashMode,
-                    zoomSystem = zoomSystem,
-                    activeLens = activeLens,
-                    currentVirtualZoom = virtualZoom,
-                    canCapture = hasCameraPermission && imageCapture != null,
-                    onSelectLens = ::selectLens,
+                    zoomHud = zoomHud.takeIf { hasCameraPermission },
+                    canCapture = hasCameraPermission && currentPreview() != null,
+                    onSelectLens = zoom::selectLens,
                     onCancelLiveLock = { viewModel.cancelLiveLock() },
                     onGalleryClick = {
                         photoPickerLauncher.launch(
@@ -699,22 +665,27 @@ fun ScannerScreen(
     }
 }
 
+private data class BoundPreview(
+    val camera: Camera,
+    val capture: ImageCapture,
+    val meteringFactory: MeteringPointFactory
+)
+
 @Composable
 private fun CameraPreviewLayer(
     flashMode: Int,
     cameraIdToBind: String?,
-    initialNativeZoomRatio: Float,
+    zoom: ScannerZoomController,
     liveAnalysisEnabled: Boolean,
     liveTargetHeightPx: Int,
-    onLiveFrame: (uprightBitmap: Bitmap, previewAspectRatio: Float, rotationToPreviewDegrees: Int) -> Unit,
-    onZoomSystemDiscovered: (CameraZoomSystem) -> Unit,
-    onCameraBound: (Camera, ImageCapture, MeteringPointFactory) -> Unit,
+    onLiveFrame: (Bitmap, Float, Int, Long) -> Unit,
+    onCameraBound: (BoundPreview?) -> Unit,
+    onCameraError: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val latestFlashMode by rememberUpdatedState(flashMode)
-    val latestInitialZoom by rememberUpdatedState(initialNativeZoomRatio)
     val latestOnLiveFrame by rememberUpdatedState(onLiveFrame)
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
 
@@ -727,7 +698,7 @@ private fun CameraPreviewLayer(
     val previewView = remember {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
-            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            implementationMode = PreviewView.ImplementationMode.PERFORMANCE
         }
     }
     val targetRotationRef = remember {
@@ -753,25 +724,50 @@ private fun CameraPreviewLayer(
         }
     }
 
-    DisposableEffect(lifecycleOwner, cameraIdToBind, liveAnalysisEnabled, liveTargetHeightPx) {
+    var enableVirtualZoom by remember(cameraIdToBind) { mutableStateOf(true) }
+    DisposableEffect(
+        lifecycleOwner, cameraIdToBind, zoom, liveAnalysisEnabled, liveTargetHeightPx, enableVirtualZoom
+    ) {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
         val executor = ContextCompat.getMainExecutor(context)
         var boundProvider: ProcessCameraProvider? = null
         var boundAnalysis: ImageAnalysis? = null
+        var virtualZoom: VirtualZoomPreview? = null
+
+        val disposed = AtomicBoolean(false)
+        fun fallbackToDirectPreview(error: Throwable) {
+            executor.execute {
+                if (!disposed.get()) {
+                    Log.w("ScannerScreen", "Virtual zoom unavailable, using direct preview", error)
+                    enableVirtualZoom = false
+                }
+            }
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START) zoom.reapply()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
 
         val listener = Runnable {
+            if (disposed.get()) return@Runnable
             runCatching {
                 val cameraProvider = cameraProviderFuture.get()
                 boundProvider = cameraProvider
+                val discovered = zoom.system ?: CameraLensDiscovery
+                    .discoverBackZoomSystem(context, cameraProvider)
+                    .also(zoom::discover)
+                val cameraId = cameraIdToBind ?: discovered.defaultLens.cameraId
+                val selector = CameraLensDiscovery.selectorForCameraId(cameraId)
 
-                val discovered = CameraLensDiscovery.discoverBackZoomSystem(context, cameraProvider)
-                onZoomSystemDiscovered(discovered)
-
-                val selector = CameraLensDiscovery.selectorForCameraId(
-                    cameraIdToBind ?: discovered.defaultLens.cameraId
-                )
-
-                val preview = Preview.Builder().build().also {
+                val previewBuilder = Preview.Builder()
+                val group = UseCaseGroup.Builder()
+                if (enableVirtualZoom && cameraId != null && discovered.minVirtualZoom < discovered.maxVirtualZoom) {
+                    val processor = VirtualZoomPreview(::fallbackToDirectPreview)
+                    virtualZoom = processor
+                    processor.configure(previewBuilder, cameraProvider.getCameraInfo(selector))
+                    group.addEffect(processor.effect)
+                }
+                val preview = previewBuilder.build().also {
                     it.surfaceProvider = previewView.surfaceProvider
                 }
                 val capture = ImageCapture.Builder()
@@ -782,7 +778,8 @@ private fun CameraPreviewLayer(
                 boundCaptureRef.set(capture)
 
                 cameraProvider.unbindAll()
-                val camera = if (liveAnalysisEnabled) {
+                group.addUseCase(preview).addUseCase(capture)
+                if (liveAnalysisEnabled) {
                     val preferredSize = Size((liveTargetHeightPx * 16) / 9, liveTargetHeightPx)
                     val resolutionSelector = ResolutionSelector.Builder()
                         .setResolutionStrategy(
@@ -800,6 +797,11 @@ private fun CameraPreviewLayer(
                         .build()
 
                     analysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                        val version = zoom.analysisVersion(SystemClock.uptimeMillis())
+                        if (disposed.get() || version == null) {
+                            imageProxy.close()
+                            return@setAnalyzer
+                        }
                         val rawBitmap = try {
                             imageProxy.toBitmap()
                         } catch (_: Exception) {
@@ -837,43 +839,47 @@ private fun CameraPreviewLayer(
                             rawBitmap
                         }
 
-                        latestOnLiveFrame(uprightBitmap, previewAspectRatio, rotationToPreviewDeg)
+                        if (disposed.get() || zoom.analysisVersion(SystemClock.uptimeMillis()) != version) {
+                            uprightBitmap.recycle()
+                        } else {
+                            latestOnLiveFrame(uprightBitmap, previewAspectRatio, rotationToPreviewDeg, version)
+                        }
                     }
                     boundAnalysis = analysis
 
-                    cameraProvider.bindToLifecycle(
-                        lifecycleOwner,
-                        selector,
-                        preview,
-                        capture,
-                        analysis
-                    )
-                } else {
-                    cameraProvider.bindToLifecycle(
-                        lifecycleOwner,
-                        selector,
-                        preview,
-                        capture
-                    )
+                    group.addUseCase(analysis)
                 }
 
-                val range = camera.cameraInfo.zoomState.value
-                val clamped = if (range != null) {
-                    latestInitialZoom.coerceIn(range.minZoomRatio, range.maxZoomRatio)
-                } else {
-                    latestInitialZoom
+                val camera = cameraProvider.bindToLifecycle(lifecycleOwner, selector, group.build())
+                val range = camera.cameraInfo.zoomState.value?.let { it.minZoomRatio..it.maxZoomRatio }
+                zoom.bind(cameraId, range, preview = { virtualZoom?.setTarget(it) }) { ratio ->
+                    camera.cameraControl.setZoomRatio(ratio)
                 }
-                camera.cameraControl.setZoomRatio(clamped)
-                onCameraBound(camera, capture, previewView.meteringPointFactory)
+                onCameraBound(BoundPreview(camera, capture, previewView.meteringPointFactory))
+            }.onFailure { error ->
+                if (virtualZoom != null) {
+                    fallbackToDirectPreview(error)
+                } else if (cameraIdToBind != null) {
+                    Log.e("ScannerScreen", "Failed to bind camera $cameraIdToBind", error)
+                    zoom.selectDefaultLens()
+                } else {
+                    Log.e("ScannerScreen", "Failed to bind default camera", error)
+                    onCameraError("Unable to start the camera. Please try again.")
+                }
             }
         }
 
         cameraProviderFuture.addListener(listener, executor)
 
         onDispose {
+            disposed.set(true)
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            zoom.unbind()
+            onCameraBound(null)
             boundAnalysis?.clearAnalyzer()
             boundCaptureRef.set(null)
             boundProvider?.unbindAll()
+            virtualZoom?.close()
         }
     }
 
@@ -1088,9 +1094,7 @@ private fun CameraBottomControlBar(
     captureMode: CaptureMode,
     liveTracking: LiveTrackingUiState,
     flashMode: CameraFlashMode,
-    zoomSystem: CameraZoomSystem,
-    activeLens: CameraLensOption,
-    currentVirtualZoom: Float,
+    zoomHud: ZoomHud?,
     canCapture: Boolean,
     onSelectLens: (CameraLensOption) -> Unit,
     onCancelLiveLock: () -> Unit,
@@ -1134,11 +1138,9 @@ private fun CameraBottomControlBar(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        if (canCapture && zoomSystem.lenses.isNotEmpty()) {
+        if (zoomHud != null) {
             CameraLensSwitcherBar(
-                lenses = zoomSystem.lenses,
-                activeLens = activeLens,
-                currentVirtualZoom = currentVirtualZoom,
+                zoomHud = zoomHud,
                 showCancelLockSlot = isLiveMode,
                 canCancelLiveLock = isLiveMode && liveTracking.hasOverlay,
                 onSelectLens = onSelectLens,
@@ -1239,9 +1241,7 @@ private fun CameraBottomControlBar(
 
 @Composable
 private fun CameraLensSwitcherBar(
-    lenses: List<CameraLensOption>,
-    activeLens: CameraLensOption,
-    currentVirtualZoom: Float,
+    zoomHud: ZoomHud,
     showCancelLockSlot: Boolean,
     canCancelLiveLock: Boolean,
     onSelectLens: (CameraLensOption) -> Unit,
@@ -1261,13 +1261,10 @@ private fun CameraLensSwitcherBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                lenses.forEach { lens ->
-                    val isSelected = lens.id == activeLens.id
-                    val displayLabel = if (isSelected && abs(currentVirtualZoom - lens.virtualZoomFactor) >= 0.08f) {
-                        CameraLensResolver.formatZoomLabel(currentVirtualZoom)
-                    } else {
-                        lens.label
-                    }
+                val currentLabel = CameraLensResolver.formatZoomLabel(zoomHud.tenths / 10f)
+                zoomHud.system.lenses.forEach { lens ->
+                    val isSelected = lens.id == zoomHud.lens.id
+                    val displayLabel = if (isSelected) currentLabel else lens.label
                     Surface(
                         modifier = Modifier.clickable { onSelectLens(lens) },
                         shape = RoundedCornerShape(6.dp),

@@ -36,8 +36,16 @@ data class CameraZoomSystem(
     val maxVirtualZoom: Float,
     val primaryCameraId: String?
 ) {
-    val defaultLens: CameraLensOption
-        get() = lenses.minByOrNull { abs(it.virtualZoomFactor - 1.0f) } ?: lenses.first()
+    // These lists only change during discovery. Avoid sorting and grouping on every touch.
+    internal val sortedLenses = lenses.sortedBy { it.virtualZoomFactor }
+    val defaultLens = sortedLenses.minBy { abs(it.virtualZoomFactor - 1.0f) }
+    internal val physicalCameras = if (lenses.all { it.isLogicalZoomStop }) {
+        emptyList()
+    } else {
+        sortedLenses.groupBy { it.cameraId }.values.map { group ->
+            group.firstOrNull { abs(it.virtualZoomFactor - 1.0f) < 0.05f } ?: group.first()
+        }.sortedBy { it.virtualZoomFactor }
+    }
 
     fun nextLensAfter(current: CameraLensOption): CameraLensOption {
         if (lenses.size <= 1) return current
@@ -262,36 +270,26 @@ object CameraLensResolver {
         desiredVirtualZoom: Float
     ): ResolvedZoomTarget {
         val clamped = desiredVirtualZoom.coerceIn(system.minVirtualZoom, system.maxVirtualZoom)
-        val hasDiscreteCameras = system.lenses.any { !it.isLogicalZoomStop }
+        val highlighted = system.sortedLenses.lastOrNull { clamped >= it.virtualZoomFactor - 0.05f }
+            ?: system.sortedLenses.first()
 
-        if (!hasDiscreteCameras) {
+        if (system.physicalCameras.isEmpty()) {
             // Pure logical multi-camera: Android's Camera2 HAL switches physical sensors seamlessly
             // when setZoomRatio crosses lens thresholds.
-            val highlightedLens = pickHighlightedLens(system.lenses, clamped)
             val nativeZoom = clamped.coerceIn(
-                highlightedLens.cameraMinNativeZoom,
-                highlightedLens.cameraMaxNativeZoom
+                highlighted.cameraMinNativeZoom,
+                highlighted.cameraMaxNativeZoom
             )
             return ResolvedZoomTarget(
-                activeLens = highlightedLens,
+                activeLens = highlighted,
                 cameraIdToBind = system.primaryCameraId,
                 nativeZoomRatio = nativeZoom,
                 displayVirtualZoom = clamped
             )
         }
 
-        // Mixed / discrete physical cameras: build one physical representative per cameraId
-        val physicalCameras = system.lenses
-            .groupBy { it.cameraId }
-            .map { (_, group) ->
-                // Prefer the 1x primary stop for primary camera, else lowest virtual factor
-                group.firstOrNull { abs(it.virtualZoomFactor - 1.0f) < 0.05f }
-                    ?: group.minBy { it.virtualZoomFactor }
-            }
-            .sortedBy { it.virtualZoomFactor }
-
         val chosenPhysical = selectPhysicalCameraWithHysteresis(
-            physicalCameras = physicalCameras,
+            physicalCameras = system.physicalCameras,
             currentCameraId = currentLens.cameraId,
             virtualZoom = clamped
         )
@@ -306,7 +304,6 @@ object CameraLensResolver {
             )
         }
 
-        val highlighted = pickHighlightedLens(system.lenses, clamped)
         val activeLens = if (highlighted.cameraId == chosenPhysical.cameraId) {
             highlighted
         } else {
@@ -381,15 +378,6 @@ object CameraLensResolver {
         // Pick the highest-factor camera whose base factor is <= virtualZoom (or the widest)
         return physicalCameras.lastOrNull { virtualZoom >= it.virtualZoomFactor - 0.02f }
             ?: physicalCameras.first()
-    }
-
-    private fun pickHighlightedLens(
-        lenses: List<CameraLensOption>,
-        virtualZoom: Float
-    ): CameraLensOption {
-        val sorted = lenses.sortedBy { it.virtualZoomFactor }
-        return sorted.lastOrNull { virtualZoom >= it.virtualZoomFactor - 0.05f }
-            ?: sorted.first()
     }
 
     private fun roundZoomStop(raw: Float): Float = (raw * 10f).roundToInt() / 10f
@@ -486,11 +474,10 @@ object CameraLensDiscovery {
         if (cameraId == null) return CameraSelector.DEFAULT_BACK_CAMERA
         return CameraSelector.Builder()
             .addCameraFilter { cameraInfos ->
-                val match = cameraInfos.filter { info ->
+                // A discrete lens uses its own native zoom range. Never silently feed it
+                // to the default camera if this lens is unavailable.
+                cameraInfos.filter { info ->
                     runCatching { Camera2CameraInfo.from(info).cameraId == cameraId }.getOrDefault(false)
-                }
-                match.ifEmpty {
-                    CameraSelector.DEFAULT_BACK_CAMERA.filter(cameraInfos)
                 }
             }
             .build()

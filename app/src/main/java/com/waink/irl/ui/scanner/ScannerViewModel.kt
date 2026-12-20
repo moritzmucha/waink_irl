@@ -67,6 +67,7 @@ sealed interface ScannerPhase {
  * Live HUD overlay state rendered on top of the camera preview in [CaptureMode.LIVE].
  */
 data class LiveTrackingUiState(
+    val previewVersion: Long = 0L,
     val trackId: Long? = null,
     val previewBox: NormalizedBoundingBox? = null,
     val previewFrameAspectRatio: Float? = null,
@@ -160,6 +161,8 @@ class ScannerViewModel(
         uprightBitmap: Bitmap,
         previewFrameAspectRatio: Float,
         rotationToPreviewDegrees: Int,
+        previewVersion: Long,
+        isCurrent: () -> Boolean,
         nowMs: Long = System.currentTimeMillis()
     ) {
         var ownershipTransferred = false
@@ -182,7 +185,7 @@ class ScannerViewModel(
             var shouldComputeAnchor = false
 
             synchronized(liveStateLock) {
-                if (_phase.value !is ScannerPhase.CameraReady || isFreezingLiveTrack) {
+                if (!isCurrent() || _phase.value !is ScannerPhase.CameraReady || isFreezingLiveTrack) {
                     return
                 }
                 lastPreviewFrameAspectRatio = previewFrameAspectRatio
@@ -345,7 +348,14 @@ class ScannerViewModel(
                 }
             }
 
-            _liveTracking.value = nextUiState
+            // The tracker can retain the previous box while optics settle or a lock is
+            // occluded. Only a new observation can validate coordinates after a zoom.
+            val coordinatesVersion = if (step.isLensSettling || step.isOccluded) {
+                _liveTracking.value.previewVersion
+            } else {
+                previewVersion
+            }
+            _liveTracking.value = nextUiState.copy(previewVersion = coordinatesVersion)
 
             pass1ToLaunch?.let { (trackId, frame) -> launchLivePass1(trackId, frame) }
             pass2ToLaunch?.let { (trackId, frames) -> launchLivePass2(trackId, frames) }
@@ -578,6 +588,7 @@ class ScannerViewModel(
                     activeLiveSession = LiveTrackSession(trackId = selected.newTrackId)
                     val previewBox = rotateNormalizedBox(selected.smoothedBox, lastRotationToPreviewDegrees)
                     LiveTrackingUiState(
+                        previewVersion = _liveTracking.value.previewVersion,
                         trackId = selected.newTrackId,
                         previewBox = previewBox,
                         previewFrameAspectRatio = lastPreviewFrameAspectRatio,
