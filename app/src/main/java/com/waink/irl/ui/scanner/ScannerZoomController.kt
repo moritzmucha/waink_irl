@@ -53,9 +53,11 @@ internal class ScannerZoomController(
     private var lastNotifiedZoom = target.displayVirtualZoom
     private var version = 0L
 
-    // Only these two values are read on the analysis executor.
+    // Only these values are read on the analysis executor.
     @Volatile private var submitted: Submission? = null
     @Volatile private var pauseAnalysisUntil = 0L
+    @Volatile var activeLens: CameraLensOption = hud.lens
+        private set
 
     val hasMatchingCamera: Boolean
         get() = binding?.let { it.id == target.cameraIdToBind } == true
@@ -64,6 +66,7 @@ internal class ScannerZoomController(
         if (discovered) return
         discovered = true
         hud = ZoomHud(system)
+        activeLens = hud.lens
         target = hud.lens.asTarget()
         lastNotifiedZoom = target.displayVirtualZoom
         onHudChanged(hud)
@@ -135,6 +138,7 @@ internal class ScannerZoomController(
         if (next == target) return
         submitted = null
         target = next
+        activeLens = next.activeLens
         val tenths = (next.displayVirtualZoom * 10).roundToInt()
         if (next.activeLens != hud.lens || tenths != hud.tenths) {
             hud = ZoomHud(hud.system, next.activeLens, tenths)

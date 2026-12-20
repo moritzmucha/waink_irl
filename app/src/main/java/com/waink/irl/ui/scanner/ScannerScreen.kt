@@ -123,6 +123,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.waink.irl.LocalHardwareCameraKeyHost
 import com.waink.irl.data.preferences.CameraFlashMode
 import com.waink.irl.data.preferences.CaptureMode
+import com.waink.irl.data.recognition.ImageCaptureExifMetadata
 import com.waink.irl.domain.model.RecognitionProvider
 import com.waink.irl.ui.components.LiveReticleOverlay
 import com.waink.irl.ui.components.ScanningRadarOverlay
@@ -363,13 +364,14 @@ fun ScannerScreen(
                         zoom = zoom,
                         liveAnalysisEnabled = settings.captureMode == CaptureMode.LIVE,
                         liveTargetHeightPx = settings.latencyProfile.liveStreamTargetHeightPx,
-                        onLiveFrame = { bitmap, aspectRatio, rotation, version ->
+                        onLiveFrame = { bitmap, aspectRatio, rotation, version, exifMetadata ->
                             viewModel.processLiveAnalysisFrame(
                                 uprightBitmap = bitmap,
                                 previewFrameAspectRatio = aspectRatio,
                                 rotationToPreviewDegrees = rotation,
                                 previewVersion = version,
-                                isCurrent = { zoom.analysisVersion(SystemClock.uptimeMillis()) == version }
+                                isCurrent = { zoom.analysisVersion(SystemClock.uptimeMillis()) == version },
+                                exifMetadata = exifMetadata
                             )
                         },
                         onCameraBound = { boundPreview = it },
@@ -694,7 +696,7 @@ private fun CameraPreviewLayer(
     zoom: ScannerZoomController,
     liveAnalysisEnabled: Boolean,
     liveTargetHeightPx: Int,
-    onLiveFrame: (Bitmap, Float, Int, Long) -> Unit,
+    onLiveFrame: (Bitmap, Float, Int, Long, ImageCaptureExifMetadata) -> Unit,
     onCameraBound: (BoundPreview?) -> Unit,
     onCameraError: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -777,17 +779,22 @@ private fun CameraPreviewLayer(
 
                 val previewBuilder = Preview.Builder()
                 val group = UseCaseGroup.Builder()
+                val opticalMetadata = LiveOpticalMetadata()
+                val cameraInfo = cameraProvider.getCameraInfo(selector)
                 if (enableVirtualZoom && cameraId != null && discovered.minVirtualZoom < discovered.maxVirtualZoom) {
                     val processor = VirtualZoomPreview(::fallbackToDirectPreview)
                     virtualZoom = processor
-                    processor.configure(previewBuilder, cameraProvider.getCameraInfo(selector))
+                    processor.configure(previewBuilder, cameraInfo, opticalMetadata)
                     group.addEffect(processor.effect)
+                } else {
+                    LiveOpticalMetadata.attachMetadataCallback(previewBuilder, cameraInfo, opticalMetadata)
                 }
                 val preview = previewBuilder.build().also {
                     it.surfaceProvider = previewView.surfaceProvider
                 }
                 val capture = ImageCapture.Builder()
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                    .setJpegQuality(95)
                     .setFlashMode(latestFlashMode)
                     .setTargetRotation(targetRotationRef.get())
                     .build()
@@ -858,7 +865,17 @@ private fun CameraPreviewLayer(
                         if (disposed.get() || zoom.analysisVersion(SystemClock.uptimeMillis()) != version) {
                             uprightBitmap.recycle()
                         } else {
-                            latestOnLiveFrame(uprightBitmap, previewAspectRatio, rotationToPreviewDeg, version)
+                            val exifMetadata = opticalMetadata.snapshot(
+                                capturedAtEpochMs = System.currentTimeMillis(),
+                                activeLens = zoom.activeLens
+                            )
+                            latestOnLiveFrame(
+                                uprightBitmap,
+                                previewAspectRatio,
+                                rotationToPreviewDeg,
+                                version,
+                                exifMetadata
+                            )
                         }
                     }
                     boundAnalysis = analysis

@@ -28,7 +28,9 @@ data class CameraLensOption(
     val targetNativeZoomRatio: Float,
     val isLogicalZoomStop: Boolean,
     val cameraMinNativeZoom: Float = 1.0f,
-    val cameraMaxNativeZoom: Float = 8.0f
+    val cameraMaxNativeZoom: Float = 8.0f,
+    val physicalFocalLengthMm: Float? = null,
+    val focalLength35mmEquiv: Int? = null
 )
 
 data class CameraZoomSystem(
@@ -92,7 +94,8 @@ internal data class DiscoveredBackCamera(
     val minZoomRatio: Float,
     val maxZoomRatio: Float,
     val equiv35mmFocalLength: Float?,
-    val physicalSubCameraEquiv35mm: List<Float> = emptyList()
+    val physicalSubCameraEquiv35mm: List<Float> = emptyList(),
+    val physicalFocalLengthMm: Float? = null
 )
 
 object CameraLensResolver {
@@ -137,7 +140,8 @@ object CameraLensResolver {
                 targetNativeZoomRatio = primaryMin,
                 isLogicalZoomStop = true,
                 cameraMinNativeZoom = primaryMin,
-                cameraMaxNativeZoom = primaryMax
+                cameraMaxNativeZoom = primaryMax,
+                focalLength35mmEquiv = mainEquiv?.let { (it * uwFactor).roundToInt() }
             )
         }
 
@@ -151,7 +155,9 @@ object CameraLensResolver {
             targetNativeZoomRatio = 1.0f,
             isLogicalZoomStop = true,
             cameraMinNativeZoom = primaryMin,
-            cameraMaxNativeZoom = primaryMax
+            cameraMaxNativeZoom = primaryMax,
+            physicalFocalLengthMm = primary.physicalFocalLengthMm,
+            focalLength35mmEquiv = mainEquiv?.roundToInt()
         )
 
         // 3. Add physical telephoto stops exposed inside the logical multi-camera (API 28+)
@@ -205,7 +211,9 @@ object CameraLensResolver {
                                 targetNativeZoomRatio = 1.0f,
                                 isLogicalZoomStop = false,
                                 cameraMinNativeZoom = other.minZoomRatio.coerceAtLeast(1.0f),
-                                cameraMaxNativeZoom = other.maxZoomRatio.coerceAtLeast(1.0f)
+                                cameraMaxNativeZoom = other.maxZoomRatio.coerceAtLeast(1.0f),
+                                physicalFocalLengthMm = other.physicalFocalLengthMm,
+                                focalLength35mmEquiv = otherEquiv.roundToInt()
                             )
                         }
                     }
@@ -232,7 +240,9 @@ object CameraLensResolver {
                                 targetNativeZoomRatio = 1.0f,
                                 isLogicalZoomStop = false,
                                 cameraMinNativeZoom = other.minZoomRatio.coerceAtLeast(1.0f),
-                                cameraMaxNativeZoom = other.maxZoomRatio.coerceAtLeast(1.0f)
+                                cameraMaxNativeZoom = other.maxZoomRatio.coerceAtLeast(1.0f),
+                                physicalFocalLengthMm = other.physicalFocalLengthMm,
+                                focalLength35mmEquiv = otherEquiv.roundToInt()
                             )
                         }
                     }
@@ -422,7 +432,8 @@ object CameraLensResolver {
         targetNativeZoomRatio = stop.coerceIn(minNative, maxNative),
         isLogicalZoomStop = true,
         cameraMinNativeZoom = minNative,
-        cameraMaxNativeZoom = maxNative
+        cameraMaxNativeZoom = maxNative,
+        focalLength35mmEquiv = resolveMainFocalLength(primary)?.let { (it * stop).roundToInt() }
     )
 
     private fun selectPhysicalCameraWithHysteresis(
@@ -537,7 +548,8 @@ object CameraLensDiscovery {
                 minZoomRatio = minZoom,
                 maxZoomRatio = maxZoom,
                 equiv35mmFocalLength = equiv35mm,
-                physicalSubCameraEquiv35mm = subEquivs
+                physicalSubCameraEquiv35mm = subEquivs,
+                physicalFocalLengthMm = focalLength
             )
         }
 

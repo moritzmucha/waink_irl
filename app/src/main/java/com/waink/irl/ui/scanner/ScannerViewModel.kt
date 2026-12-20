@@ -15,6 +15,7 @@ import com.waink.irl.data.preferences.CaptureMode
 import com.waink.irl.data.preferences.SettingsRepository
 import com.waink.irl.data.recognition.CapturedFrame
 import com.waink.irl.data.recognition.FrameQualityScorer
+import com.waink.irl.data.recognition.ImageCaptureExifMetadata
 import com.waink.irl.data.recognition.ImagePreprocessor
 import com.waink.irl.data.recognition.LiveVehicleTracker
 import com.waink.irl.data.recognition.LocalVehicleDetector
@@ -124,11 +125,18 @@ class ScannerViewModel(
     private var lastPreviewFrameAspectRatio: Float? = null
     private var lastRotationToPreviewDegrees: Int = 0
 
+    private data class PendingBitmapSave(
+        val bitmap: Bitmap,
+        val score: Float,
+        val exifMetadata: ImageCaptureExifMetadata
+    )
+
     private data class LiveTrackSession(
         val trackId: Long,
         val startedAtEpochMs: Long = System.currentTimeMillis(),
         var anchorEmbedding: FloatArray? = null,
         var bestBitmap: Bitmap? = null,
+        var bestExifMetadata: ImageCaptureExifMetadata? = null,
         var bestScore: Float = -1f,
         var bestNormalizedBox: NormalizedBoundingBox? = null,
         var savedPhotoPath: String? = null,
@@ -163,7 +171,8 @@ class ScannerViewModel(
         rotationToPreviewDegrees: Int,
         previewVersion: Long,
         isCurrent: () -> Boolean,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        exifMetadata: ImageCaptureExifMetadata = ImageCaptureExifMetadata(capturedAtEpochMs = nowMs)
     ) {
         var ownershipTransferred = false
         try {
@@ -231,7 +240,7 @@ class ScannerViewModel(
 
             var pass1ToLaunch: Pair<Long, CapturedFrame>? = null
             var pass2ToLaunch: Pair<Long, List<CapturedFrame>>? = null
-            var photoUpgradeToLaunch: Triple<Long, Bitmap, Float>? = null
+            var photoUpgradeToLaunch: Pair<Long, PendingBitmapSave>? = null
             var nextUiState: LiveTrackingUiState
 
             synchronized(liveStateLock) {
@@ -281,6 +290,7 @@ class ScannerViewModel(
                             if (session.bestBitmap == null || quality > session.bestScore * BEST_FRAME_IMPROVEMENT_FACTOR) {
                                 session.bestBitmap?.recycle()
                                 session.bestBitmap = uprightBitmap
+                                session.bestExifMetadata = exifMetadata
                                 session.bestScore = quality
                                 session.bestNormalizedBox = matched.normalizedVehicleBox
                                 ownershipTransferred = true
@@ -293,7 +303,7 @@ class ScannerViewModel(
                                         uprightBitmap.copy(Bitmap.Config.ARGB_8888, false)
                                     }.getOrNull()
                                     if (copy != null) {
-                                        photoUpgradeToLaunch = Triple(trackId, copy, quality)
+                                        photoUpgradeToLaunch = trackId to PendingBitmapSave(copy, quality, exifMetadata)
                                     }
                                 }
                             }
@@ -359,8 +369,8 @@ class ScannerViewModel(
 
             pass1ToLaunch?.let { (trackId, frame) -> launchLivePass1(trackId, frame) }
             pass2ToLaunch?.let { (trackId, frames) -> launchLivePass2(trackId, frames) }
-            photoUpgradeToLaunch?.let { (trackId, bitmapCopy, score) ->
-                launchLoggedPhotoUpgrade(trackId, bitmapCopy, score)
+            photoUpgradeToLaunch?.let { (trackId, pending) ->
+                launchLoggedPhotoUpgrade(trackId, pending)
             }
         } finally {
             if (!ownershipTransferred && !uprightBitmap.isRecycled) {
@@ -419,16 +429,21 @@ class ScannerViewModel(
 
         _liveTracking.value = LiveTrackingUiState()
 
+        val bestExif = sessionCopy.bestExifMetadata
+            ?: ImageCaptureExifMetadata(capturedAtEpochMs = sessionCopy.startedAtEpochMs)
+
         if (recognition != null) {
             activeScanJob?.cancel()
             activeScanJob = viewModelScope.launch {
                 try {
                     val photoPath = when {
                         needsPhotoSave && bitmapCopy != null -> {
-                            ImagePreprocessor.saveDisplayBitmap(getApplication(), bitmapCopy)
+                            ImagePreprocessor.saveDisplayBitmap(getApplication(), bitmapCopy, bestExif)
                         }
                         sessionCopy.savedPhotoPath != null -> sessionCopy.savedPhotoPath!!
-                        bitmapCopy != null -> ImagePreprocessor.saveDisplayBitmap(getApplication(), bitmapCopy)
+                        bitmapCopy != null -> {
+                            ImagePreprocessor.saveDisplayBitmap(getApplication(), bitmapCopy, bestExif)
+                        }
                         else -> {
                             _phase.value = ScannerPhase.CameraReady
                             return@launch
@@ -477,7 +492,7 @@ class ScannerViewModel(
         viewModelScope.launch {
             try {
                 val savedPath = bitmapCopy?.let {
-                    ImagePreprocessor.saveDisplayBitmap(getApplication(), it)
+                    ImagePreprocessor.saveDisplayBitmap(getApplication(), it, bestExif)
                 }
                 synchronized(liveStateLock) {
                     activeLiveSession?.takeIf { it.trackId == sessionCopy.trackId }?.let { live ->
@@ -644,7 +659,7 @@ class ScannerViewModel(
                 val outcome = coordinator.analyzeFrame(frame, currentSettings)
 
                 var freezeSnapshot: Triple<VehicleRecognitionResult, String?, Long>? = null
-                var bitmapToSave: Pair<Bitmap, Float>? = null
+                var bitmapToSave: PendingBitmapSave? = null
                 var shouldAutoLog = false
                 var pass2FramesToLaunch: List<CapturedFrame>? = null
                 var freezeFailureMessage: String? = null
@@ -653,6 +668,8 @@ class ScannerViewModel(
                     val session = activeLiveSession?.takeIf { it.trackId == trackId } ?: return@launch
                     session.pass1InFlight = false
                     session.pass1Completed = true
+                    val sessionExif = session.bestExifMetadata
+                        ?: ImageCaptureExifMetadata(capturedAtEpochMs = session.startedAtEpochMs)
 
                     when (outcome) {
                         is RecognitionOutcome.Success -> {
@@ -667,7 +684,9 @@ class ScannerViewModel(
                                         val copy = session.bestBitmap?.takeIf { !it.isRecycled }?.let {
                                             runCatching { it.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
                                         }
-                                        if (copy != null) bitmapToSave = copy to session.bestScore
+                                        if (copy != null) {
+                                            bitmapToSave = PendingBitmapSave(copy, session.bestScore, sessionExif)
+                                        }
                                     }
                                     shouldAutoLog = currentSettings.autoLogSightings
                                     freezeSnapshot = Triple(enriched, session.savedPhotoPath, session.startedAtEpochMs)
@@ -680,7 +699,9 @@ class ScannerViewModel(
                                         val copy = session.bestBitmap?.takeIf { !it.isRecycled }?.let {
                                             runCatching { it.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
                                         }
-                                        if (copy != null) bitmapToSave = copy to session.bestScore
+                                        if (copy != null) {
+                                            bitmapToSave = PendingBitmapSave(copy, session.bestScore, sessionExif)
+                                        }
                                         shouldAutoLog = true
                                     }
                                     if (!session.pass2Triggered && session.angleCrops.size >= 2) {
@@ -719,11 +740,15 @@ class ScannerViewModel(
 
                 freezeSnapshot?.let { (result, existingPath, capturedAt) ->
                     val savedPath = try {
-                        existingPath ?: bitmapToSave?.first?.let {
-                            ImagePreprocessor.saveDisplayBitmap(getApplication(), it)
+                        existingPath ?: bitmapToSave?.let { pending ->
+                            ImagePreprocessor.saveDisplayBitmap(
+                                context = getApplication(),
+                                uprightBitmap = pending.bitmap,
+                                exifMetadata = pending.exifMetadata
+                            )
                         }
                     } finally {
-                        bitmapToSave?.first?.takeIf { !it.isRecycled }?.recycle()
+                        bitmapToSave?.bitmap?.takeIf { !it.isRecycled }?.recycle()
                     }
                     if (savedPath == null) {
                         _phase.value = ScannerPhase.CameraReady
@@ -754,9 +779,13 @@ class ScannerViewModel(
                 val toSave = bitmapToSave
                 if (shouldAutoLog && toSave != null) {
                     val savedPath = try {
-                        ImagePreprocessor.saveDisplayBitmap(getApplication(), toSave.first)
+                        ImagePreprocessor.saveDisplayBitmap(
+                            context = getApplication(),
+                            uprightBitmap = toSave.bitmap,
+                            exifMetadata = toSave.exifMetadata
+                        )
                     } finally {
-                        if (!toSave.first.isRecycled) toSave.first.recycle()
+                        if (!toSave.bitmap.isRecycled) toSave.bitmap.recycle()
                     }
                     val resultForLog = synchronized(liveStateLock) {
                         activeLiveSession?.takeIf { it.trackId == trackId }?.recognition
@@ -774,7 +803,7 @@ class ScannerViewModel(
                         synchronized(liveStateLock) {
                             activeLiveSession?.takeIf { it.trackId == trackId }?.let { live ->
                                 live.savedPhotoPath = savedPath
-                                live.savedPhotoScore = toSave.second
+                                live.savedPhotoScore = toSave.score
                                 live.loggedSightingId = logged.id
                             }
                         }
@@ -782,7 +811,7 @@ class ScannerViewModel(
                         runCatching { File(savedPath).takeIf { it.exists() }?.delete() }
                     }
                 } else {
-                    toSave?.first?.takeIf { !it.isRecycled }?.recycle()
+                    toSave?.bitmap?.takeIf { !it.isRecycled }?.recycle()
                 }
 
                 publishLiveUiFromSession(trackId)
@@ -818,7 +847,7 @@ class ScannerViewModel(
 
                 var updateLogParams: Triple<Long, Long, VehicleRecognitionResult>? = null
                 var existingPathForUpdate: String? = null
-                var sharperBitmapCopy: Pair<Bitmap, Float>? = null
+                var sharperBitmapCopy: PendingBitmapSave? = null
 
                 synchronized(liveStateLock) {
                     val session = activeLiveSession?.takeIf { it.trackId == trackId } ?: return@launch
@@ -839,7 +868,9 @@ class ScannerViewModel(
                                     runCatching { it.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
                                 }
                                 if (copy != null) {
-                                    sharperBitmapCopy = copy to session.bestScore
+                                    val sessionExif = session.bestExifMetadata
+                                        ?: ImageCaptureExifMetadata(capturedAtEpochMs = session.startedAtEpochMs)
+                                    sharperBitmapCopy = PendingBitmapSave(copy, session.bestScore, sessionExif)
                                 }
                             }
                         }
@@ -848,11 +879,15 @@ class ScannerViewModel(
 
                 updateLogParams?.let { (loggedId, startedAt, refinedResult) ->
                     val upgradedPath = try {
-                        sharperBitmapCopy?.first?.let {
-                            ImagePreprocessor.saveDisplayBitmap(getApplication(), it)
+                        sharperBitmapCopy?.let { pending ->
+                            ImagePreprocessor.saveDisplayBitmap(
+                                context = getApplication(),
+                                uprightBitmap = pending.bitmap,
+                                exifMetadata = pending.exifMetadata
+                            )
                         } ?: existingPathForUpdate
                     } finally {
-                        sharperBitmapCopy?.first?.takeIf { !it.isRecycled }?.recycle()
+                        sharperBitmapCopy?.bitmap?.takeIf { !it.isRecycled }?.recycle()
                     }
                     if (upgradedPath != null) {
                         sightingRepository.updateSightingValuation(
@@ -864,11 +899,11 @@ class ScannerViewModel(
                         synchronized(liveStateLock) {
                             activeLiveSession?.takeIf { it.trackId == trackId }?.let { live ->
                                 live.savedPhotoPath = upgradedPath
-                                sharperBitmapCopy?.second?.let { live.savedPhotoScore = it }
+                                sharperBitmapCopy?.score?.let { live.savedPhotoScore = it }
                             }
                         }
                     }
-                } ?: sharperBitmapCopy?.first?.takeIf { !it.isRecycled }?.recycle()
+                } ?: sharperBitmapCopy?.bitmap?.takeIf { !it.isRecycled }?.recycle()
 
                 publishLiveUiFromSession(trackId)
             } catch (e: CancellationException) {
@@ -882,11 +917,15 @@ class ScannerViewModel(
         }
     }
 
-    private fun launchLoggedPhotoUpgrade(trackId: Long, bitmapCopy: Bitmap, newScore: Float) {
+    private fun launchLoggedPhotoUpgrade(trackId: Long, pending: PendingBitmapSave) {
         livePhotoUpgradeJob?.cancel()
         livePhotoUpgradeJob = viewModelScope.launch {
             try {
-                val savedPath = ImagePreprocessor.saveDisplayBitmap(getApplication(), bitmapCopy)
+                val savedPath = ImagePreprocessor.saveDisplayBitmap(
+                    context = getApplication(),
+                    uprightBitmap = pending.bitmap,
+                    exifMetadata = pending.exifMetadata
+                )
                 val logInfo = synchronized(liveStateLock) {
                     val session = activeLiveSession?.takeIf { it.trackId == trackId }
                     val id = session?.loggedSightingId
@@ -908,7 +947,7 @@ class ScannerViewModel(
                     synchronized(liveStateLock) {
                         activeLiveSession?.takeIf { it.trackId == trackId }?.let { live ->
                             live.savedPhotoPath = savedPath
-                            live.savedPhotoScore = newScore
+                            live.savedPhotoScore = pending.score
                         }
                     }
                 } else {
@@ -919,7 +958,7 @@ class ScannerViewModel(
             } catch (_: Exception) {
                 // Non-critical photo upgrade failure; keep existing saved frame
             } finally {
-                if (!bitmapCopy.isRecycled) bitmapCopy.recycle()
+                if (!pending.bitmap.isRecycled) pending.bitmap.recycle()
             }
         }
     }
@@ -945,12 +984,14 @@ class ScannerViewModel(
         activeScanJob = viewModelScope.launch {
             _phase.value = ScannerPhase.Analyzing(photoPath = tempFile.absolutePath)
             try {
+                val capturedAtEpochMs = System.currentTimeMillis()
                 val profile = settingsRepository.settingsFlow.first().latencyProfile
                 val prepared = ImagePreprocessor.prepareFromFile(
                     context = getApplication(),
                     sourceFile = tempFile,
                     latencyProfile = profile,
-                    localDetector = localDetector
+                    localDetector = localDetector,
+                    capturedAtEpochMs = capturedAtEpochMs
                 )
                 pendingUnloggedPhotoPath = prepared.savedPhotoPath
                 _phase.value = ScannerPhase.Analyzing(photoPath = prepared.savedPhotoPath)
@@ -959,7 +1000,7 @@ class ScannerViewModel(
                     frame = prepared.frame,
                     savedPhotoPath = prepared.savedPhotoPath,
                     existingSightingId = null,
-                    capturedAtEpochMs = System.currentTimeMillis()
+                    capturedAtEpochMs = capturedAtEpochMs
                 )
             } catch (e: CancellationException) {
                 runCatching { tempFile.delete() }
@@ -980,12 +1021,14 @@ class ScannerViewModel(
         activeScanJob = viewModelScope.launch {
             _phase.value = ScannerPhase.Analyzing(photoPath = null)
             try {
+                val capturedAtEpochMs = System.currentTimeMillis()
                 val profile = settingsRepository.settingsFlow.first().latencyProfile
                 val prepared = ImagePreprocessor.prepareFromUri(
                     context = getApplication(),
                     uri = uri,
                     latencyProfile = profile,
-                    localDetector = localDetector
+                    localDetector = localDetector,
+                    capturedAtEpochMs = capturedAtEpochMs
                 )
                 pendingUnloggedPhotoPath = prepared.savedPhotoPath
                 _phase.value = ScannerPhase.Analyzing(photoPath = prepared.savedPhotoPath)
@@ -993,7 +1036,7 @@ class ScannerViewModel(
                     frame = prepared.frame,
                     savedPhotoPath = prepared.savedPhotoPath,
                     existingSightingId = null,
-                    capturedAtEpochMs = System.currentTimeMillis()
+                    capturedAtEpochMs = capturedAtEpochMs
                 )
             } catch (e: CancellationException) {
                 throw e

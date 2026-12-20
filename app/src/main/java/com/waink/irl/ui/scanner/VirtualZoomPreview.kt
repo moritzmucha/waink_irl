@@ -1,5 +1,6 @@
 package com.waink.irl.ui.scanner
 
+import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -21,9 +22,100 @@ import androidx.camera.core.Preview
 import androidx.camera.core.SurfaceOutput
 import androidx.camera.core.SurfaceProcessor
 import androidx.camera.core.SurfaceRequest
+import com.waink.irl.data.recognition.ImageCaptureExifMetadata
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.min
+
+/**
+ * Lock-free holder updated from Camera2 `onCaptureCompleted` on the camera callback thread and
+ * snapshotted on the `ImageAnalysis` thread so live-saved frames record real optical EXIF tags.
+ */
+internal class LiveOpticalMetadata {
+    @Volatile var focalLengthMm: Float? = null
+    @Volatile var fNumber: Float? = null
+    @Volatile var exposureTimeNs: Long? = null
+    @Volatile var isoSensitivity: Int? = null
+    @Volatile var zoomRatio: Float? = null
+
+    fun updateFrom(result: TotalCaptureResult, activeZoomRatio: Float?) {
+        result.get(CaptureResult.LENS_FOCAL_LENGTH)?.takeIf { it.isFinite() && it > 0f }?.let {
+            focalLengthMm = it
+        }
+        result.get(CaptureResult.LENS_APERTURE)?.takeIf { it.isFinite() && it > 0f }?.let {
+            fNumber = it
+        }
+        result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.takeIf { it > 0L }?.let {
+            exposureTimeNs = it
+        }
+        result.get(CaptureResult.SENSOR_SENSITIVITY)?.takeIf { it > 0 }?.let {
+            isoSensitivity = it
+        }
+        if (activeZoomRatio != null && activeZoomRatio.isFinite() && activeZoomRatio > 0f) {
+            zoomRatio = activeZoomRatio
+        }
+    }
+
+    fun snapshot(
+        capturedAtEpochMs: Long,
+        activeLens: CameraLensOption?
+    ): ImageCaptureExifMetadata {
+        val focal = focalLengthMm ?: activeLens?.physicalFocalLengthMm
+        val baseNativeZoom = (activeLens?.targetNativeZoomRatio ?: 1f).coerceAtLeast(0.01f)
+        val digitalZoom = zoomRatio
+            ?.let { it / baseNativeZoom }
+            ?.takeIf { it.isFinite() && it > 1.005f }
+        return ImageCaptureExifMetadata(
+            capturedAtEpochMs = capturedAtEpochMs,
+            focalLengthMm = focal,
+            focalLength35mmEquiv = activeLens?.focalLength35mmEquiv,
+            fNumber = fNumber,
+            exposureTimeNs = exposureTimeNs,
+            isoSensitivity = isoSensitivity,
+            digitalZoomRatio = digitalZoom
+        )
+    }
+
+    companion object {
+        internal fun extractZoomRatio(
+            result: TotalCaptureResult,
+            sensor: Rect?,
+            usesZoomRatio: Boolean
+        ): Float? {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && usesZoomRatio) {
+                return result.get(CaptureResult.CONTROL_ZOOM_RATIO)
+            }
+            // CameraX uses a centered sensor crop on cameras without zoomRatio.
+            val crop = result.get(CaptureResult.SCALER_CROP_REGION) ?: return null
+            if (sensor == null || crop.isEmpty) return null
+            return min(sensor.width().toFloat() / crop.width(), sensor.height().toFloat() / crop.height())
+        }
+
+        @OptIn(ExperimentalCamera2Interop::class)
+        internal fun attachMetadataCallback(
+            builder: Preview.Builder,
+            camera: CameraInfo,
+            opticalMetadata: LiveOpticalMetadata
+        ) {
+            val info = Camera2CameraInfo.from(camera)
+            val sensor = info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            val usesZoomRatio = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                info.getCameraCharacteristic(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) != null
+            Camera2Interop.Extender(builder).setSessionCaptureCallback(
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        val ratio = extractZoomRatio(result, sensor, usesZoomRatio)
+                        opticalMetadata.updateFrom(result, ratio)
+                    }
+                }
+            )
+        }
+    }
+}
 
 /**
  * A single binding's preview-only effect. The GL thread owns texture updates, GPU wide-frame
@@ -61,7 +153,11 @@ internal class VirtualZoomPreview(
     }
 
     @OptIn(ExperimentalCamera2Interop::class)
-    fun configure(builder: Preview.Builder, camera: CameraInfo) {
+    fun configure(
+        builder: Preview.Builder,
+        camera: CameraInfo,
+        opticalMetadata: LiveOpticalMetadata? = null
+    ) {
         val info = Camera2CameraInfo.from(camera)
         val sensor = info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
         val usesZoomRatio = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
@@ -73,17 +169,12 @@ internal class VirtualZoomPreview(
                     request: CaptureRequest,
                     result: TotalCaptureResult
                 ) {
+                    val ratio = LiveOpticalMetadata.extractZoomRatio(result, sensor, usesZoomRatio)
+                    opticalMetadata?.updateFrom(result, ratio)
                     val time = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
-                    val ratio = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && usesZoomRatio) {
-                        result.get(CaptureResult.CONTROL_ZOOM_RATIO) ?: return
-                    } else {
-                        // CameraX uses a centered sensor crop on cameras without zoomRatio.
-                        val crop = result.get(CaptureResult.SCALER_CROP_REGION) ?: return
-                        if (sensor == null || crop.isEmpty) return
-                        min(sensor.width().toFloat() / crop.width(), sensor.height().toFloat() / crop.height())
-                    }
+                    val activeRatio = ratio ?: return
                     handler.post {
-                        if (!closing && zoom.onResult(time, ratio)) draw()
+                        if (!closing && zoom.onResult(time, activeRatio)) draw()
                     }
                 }
             }

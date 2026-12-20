@@ -13,25 +13,76 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Client-side image preprocessing with on-device vehicle localization and full-resolution cropping:
+ * Optical & capture metadata written into saved sighting JPEGs so exported/stored frames carry
+ * full camera-grade EXIF (matching what a stock Camera app records).
+ */
+data class ImageCaptureExifMetadata(
+    val capturedAtEpochMs: Long = System.currentTimeMillis(),
+    val focalLengthMm: Float? = null,
+    val focalLength35mmEquiv: Int? = null,
+    val fNumber: Float? = null,
+    val exposureTimeNs: Long? = null,
+    val isoSensitivity: Int? = null,
+    val digitalZoomRatio: Float? = null
+)
+
+/**
+ * Client-side image preprocessing with on-device vehicle localization and full-resolution storage:
  *
- * 1. Normalizes EXIF rotation and decodes a high-resolution working image (up to 2400px).
- * 2. Saves a full uncropped display copy (up to 1600px) for the HUD backdrop & Garage.
- * 3. Runs [LocalVehicleDetector] on-device (~15-35ms) to locate the primary motorized vehicle.
- * 4. If detected, crops directly from the high-resolution image (+4% padding) and encodes as lossy WebP:
- *    - In [LatencyProfile.ACCURATE]: retains up to 2048px on the longest edge (WebP quality 78).
- *    - In [LatencyProfile.FAST]: retains up to 1024px on the longest edge (WebP quality 74).
- * 5. If no local box is found, falls back to the full uncropped image capped at 1024px (WebP).
+ * 1. **Photo mode & JPEG gallery imports:** Preserves the untouched original full-resolution JPEG
+ *    and all OEM camera EXIF directly in `filesDir/sightings/` (zero pixel recompression).
+ * 2. **Live HUD frames & non-JPEG imports:** Saves full native resolution at JPEG quality 95 with
+ *    complete EXIF metadata (timestamp + timezone offset, device make/model, focal length, aperture,
+ *    exposure time, ISO, digital zoom, software tag, and orientation).
+ * 3. **Cloud inference upload:** Runs [LocalVehicleDetector] on-device (~15-35ms) on an upright
+ *    working copy and encodes a compact WebP crop (`+4%` padding per side):
+ *    - [LatencyProfile.ACCURATE]: up to 2048px longest edge (WebP quality 78).
+ *    - [LatencyProfile.FAST]: up to 1024px longest edge (WebP quality 74).
  */
 object ImagePreprocessor {
 
     private const val MAX_SOURCE_EDGE_PX = 2400
-    private const val MAX_STORAGE_EDGE_PX = 1600
-    private const val STORAGE_JPEG_QUALITY = 88
+    private const val STORAGE_JPEG_QUALITY = 95
+    private const val APP_SOFTWARE_TAG = "WAiNK_irl"
+
+    private val PRESERVED_EXIF_TAGS = listOf(
+        ExifInterface.TAG_DATETIME,
+        ExifInterface.TAG_DATETIME_ORIGINAL,
+        ExifInterface.TAG_DATETIME_DIGITIZED,
+        ExifInterface.TAG_SUBSEC_TIME,
+        ExifInterface.TAG_SUBSEC_TIME_ORIGINAL,
+        ExifInterface.TAG_SUBSEC_TIME_DIGITIZED,
+        ExifInterface.TAG_OFFSET_TIME,
+        ExifInterface.TAG_OFFSET_TIME_ORIGINAL,
+        ExifInterface.TAG_OFFSET_TIME_DIGITIZED,
+        ExifInterface.TAG_MAKE,
+        ExifInterface.TAG_MODEL,
+        ExifInterface.TAG_FOCAL_LENGTH,
+        ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM,
+        ExifInterface.TAG_F_NUMBER,
+        ExifInterface.TAG_EXPOSURE_TIME,
+        ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY,
+        ExifInterface.TAG_DIGITAL_ZOOM_RATIO,
+        ExifInterface.TAG_WHITE_BALANCE,
+        ExifInterface.TAG_FLASH,
+        ExifInterface.TAG_GPS_LATITUDE,
+        ExifInterface.TAG_GPS_LATITUDE_REF,
+        ExifInterface.TAG_GPS_LONGITUDE,
+        ExifInterface.TAG_GPS_LONGITUDE_REF,
+        ExifInterface.TAG_GPS_ALTITUDE,
+        ExifInterface.TAG_GPS_ALTITUDE_REF,
+        ExifInterface.TAG_GPS_TIMESTAMP,
+        ExifInterface.TAG_GPS_DATESTAMP
+    )
 
     data class PreparedCapture(
         val frame: CapturedFrame,
@@ -42,20 +93,27 @@ object ImagePreprocessor {
         context: Context,
         sourceFile: File,
         latencyProfile: LatencyProfile = LatencyProfile.ACCURATE,
-        localDetector: LocalVehicleDetector? = null
+        localDetector: LocalVehicleDetector? = null,
+        capturedAtEpochMs: Long = System.currentTimeMillis()
     ): PreparedCapture = withContext(Dispatchers.IO) {
-        val orientation = runCatching {
-            ExifInterface(sourceFile.absolutePath).getAttributeInt(
-                ExifInterface.TAG_ORIENTATION,
-                ExifInterface.ORIENTATION_NORMAL
-            )
-        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        val targetFile = newSightingFile(context, capturedAtEpochMs)
 
-        val decoded = decodeSampledBitmapFromFile(sourceFile, MAX_SOURCE_EDGE_PX)
+        // Preserve the untouched full-resolution CameraX JPEG & full OEM EXIF (zero recompression)
+        if (!sourceFile.renameTo(targetFile)) {
+            sourceFile.copyTo(targetFile, overwrite = true)
+        }
+        stampMissingExifNonDestructively(targetFile, capturedAtEpochMs)
+
+        val orientation = readExifOrientation(targetFile)
+        val decoded = decodeSampledBitmapFromFile(targetFile, MAX_SOURCE_EDGE_PX)
             ?: error("Unable to decode captured photo.")
         val upright = applyExifOrientation(decoded, orientation)
         try {
-            persistAndCropForInference(context, upright, latencyProfile, localDetector)
+            val frame = buildInferenceFrame(upright, latencyProfile, localDetector)
+            PreparedCapture(
+                frame = frame,
+                savedPhotoPath = targetFile.absolutePath
+            )
         } finally {
             if (upright !== decoded) decoded.recycle()
             upright.recycle()
@@ -66,25 +124,90 @@ object ImagePreprocessor {
         context: Context,
         uri: Uri,
         latencyProfile: LatencyProfile = LatencyProfile.ACCURATE,
-        localDetector: LocalVehicleDetector? = null
+        localDetector: LocalVehicleDetector? = null,
+        capturedAtEpochMs: Long = System.currentTimeMillis()
     ): PreparedCapture = withContext(Dispatchers.IO) {
-        val orientation = runCatching {
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                ExifInterface(stream).getAttributeInt(
-                    ExifInterface.TAG_ORIENTATION,
-                    ExifInterface.ORIENTATION_NORMAL
-                )
-            } ?: ExifInterface.ORIENTATION_NORMAL
-        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        val targetFile = newSightingFile(context, capturedAtEpochMs)
+        val header = ByteArray(3)
+        val headerRead = context.contentResolver.openInputStream(uri)?.use { stream ->
+            stream.read(header)
+        } ?: 0
 
-        val decoded = decodeSampledBitmapFromUri(context, uri, MAX_SOURCE_EDGE_PX)
-            ?: error("Unable to decode selected image.")
-        val upright = applyExifOrientation(decoded, orientation)
-        try {
-            persistAndCropForInference(context, upright, latencyProfile, localDetector)
-        } finally {
-            if (upright !== decoded) decoded.recycle()
-            upright.recycle()
+        if (headerRead >= 3 && isJpegHeader(header)) {
+            // Original gallery photo is already JPEG: copy bytes untouched (full res + full EXIF)
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(targetFile).use { output ->
+                    input.copyTo(output)
+                }
+            } ?: error("Unable to open selected image.")
+
+            val orientation = readExifOrientation(targetFile)
+            val decoded = decodeSampledBitmapFromFile(targetFile, MAX_SOURCE_EDGE_PX)
+                ?: error("Unable to decode selected image.")
+            val upright = applyExifOrientation(decoded, orientation)
+            try {
+                val frame = buildInferenceFrame(upright, latencyProfile, localDetector)
+                PreparedCapture(
+                    frame = frame,
+                    savedPhotoPath = targetFile.absolutePath
+                )
+            } finally {
+                if (upright !== decoded) decoded.recycle()
+                upright.recycle()
+            }
+        } else {
+            // Non-JPEG import (PNG / HEIC / WebP): decode full resolution, save as Q95 JPEG,
+            // and copy over any source EXIF tags (capture date, camera info, GPS).
+            val sourceExifTags = mutableMapOf<String, String>()
+            var orientation = ExifInterface.ORIENTATION_NORMAL
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    val exif = ExifInterface(stream)
+                    orientation = exif.getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                    for (tag in PRESERVED_EXIF_TAGS) {
+                        exif.getAttribute(tag)?.let { value -> sourceExifTags[tag] = value }
+                    }
+                }
+            }
+
+            val fullDecoded = context.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream)
+            } ?: error("Unable to decode selected image.")
+            val upright = applyExifOrientation(fullDecoded, orientation)
+            try {
+                FileOutputStream(targetFile).use { out ->
+                    upright.compress(Bitmap.CompressFormat.JPEG, STORAGE_JPEG_QUALITY, out)
+                }
+                runCatching {
+                    ExifInterface(targetFile.absolutePath).apply {
+                        for ((tag, value) in sourceExifTags) {
+                            setAttribute(tag, value)
+                        }
+                        setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+                        if (getAttribute(ExifInterface.TAG_SOFTWARE).isNullOrBlank()) {
+                            setAttribute(ExifInterface.TAG_SOFTWARE, APP_SOFTWARE_TAG)
+                        }
+                        saveAttributes()
+                    }
+                }
+
+                val working = scaleDownIfNeeded(upright, MAX_SOURCE_EDGE_PX)
+                try {
+                    val frame = buildInferenceFrame(working, latencyProfile, localDetector)
+                    PreparedCapture(
+                        frame = frame,
+                        savedPhotoPath = targetFile.absolutePath
+                    )
+                } finally {
+                    if (working !== upright) working.recycle()
+                }
+            } finally {
+                if (upright !== fullDecoded) fullDecoded.recycle()
+                upright.recycle()
+            }
         }
     }
 
@@ -95,12 +218,15 @@ object ImagePreprocessor {
     ): CapturedFrame =
         withContext(Dispatchers.IO) {
             val file = File(savedPhotoPath)
+            val orientation = readExifOrientation(file)
             val decoded = decodeSampledBitmapFromFile(file, MAX_SOURCE_EDGE_PX)
                 ?: error("Saved photo no longer exists.")
+            val upright = applyExifOrientation(decoded, orientation)
             try {
-                buildInferenceFrame(decoded, latencyProfile, localDetector)
+                buildInferenceFrame(upright, latencyProfile, localDetector)
             } finally {
-                decoded.recycle()
+                if (upright !== decoded) decoded.recycle()
+                upright.recycle()
             }
         }
 
@@ -140,63 +266,162 @@ object ImagePreprocessor {
     }
 
     /**
-     * Persists an upright display copy (<= 1600px JPEG with explicit EXIF NORMAL tag) to internal
-     * sightings storage, returning the new file path.
+     * Persists a full native-resolution upright live frame as a Q95 JPEG with complete EXIF
+     * metadata (capture timestamp, timezone offset, device make/model, optics, and orientation).
      */
     suspend fun saveDisplayBitmap(
         context: Context,
-        uprightBitmap: Bitmap
+        uprightBitmap: Bitmap,
+        exifMetadata: ImageCaptureExifMetadata = ImageCaptureExifMetadata()
     ): String = withContext(Dispatchers.IO) {
-        val storageBitmap = scaleDownIfNeeded(uprightBitmap, MAX_STORAGE_EDGE_PX)
-        val sightingsDir = File(context.filesDir, "sightings").apply { mkdirs() }
-        val targetFile = File(sightingsDir, "sighting_${System.currentTimeMillis()}_${System.nanoTime() % 10_000}.jpg")
+        val targetFile = newSightingFile(context, exifMetadata.capturedAtEpochMs)
 
-        try {
-            FileOutputStream(targetFile).use { out ->
-                storageBitmap.compress(Bitmap.CompressFormat.JPEG, STORAGE_JPEG_QUALITY, out)
-            }
-            runCatching {
-                ExifInterface(targetFile.absolutePath).apply {
-                    setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
-                    saveAttributes()
-                }
-            }
-        } finally {
-            if (storageBitmap !== uprightBitmap) storageBitmap.recycle()
+        FileOutputStream(targetFile).use { out ->
+            uprightBitmap.compress(Bitmap.CompressFormat.JPEG, STORAGE_JPEG_QUALITY, out)
         }
+        writeFullLiveExif(targetFile, exifMetadata)
 
         targetFile.absolutePath
     }
 
-    private fun persistAndCropForInference(
-        context: Context,
-        uprightBitmap: Bitmap,
-        latencyProfile: LatencyProfile,
-        localDetector: LocalVehicleDetector?
-    ): PreparedCapture {
-        // Save full uncropped photo for HUD display & Garage
-        val storageBitmap = scaleDownIfNeeded(uprightBitmap, MAX_STORAGE_EDGE_PX)
+    private fun newSightingFile(context: Context, timestampMs: Long): File {
         val sightingsDir = File(context.filesDir, "sightings").apply { mkdirs() }
-        val targetFile = File(sightingsDir, "sighting_${System.currentTimeMillis()}.jpg")
+        return File(sightingsDir, "sighting_${timestampMs}_${System.nanoTime() % 100_000}.jpg")
+    }
 
-        FileOutputStream(targetFile).use { out ->
-            storageBitmap.compress(Bitmap.CompressFormat.JPEG, STORAGE_JPEG_QUALITY, out)
-        }
-        runCatching {
-            ExifInterface(targetFile.absolutePath).apply {
-                setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
-                saveAttributes()
-            }
-        }
-        if (storageBitmap !== uprightBitmap) storageBitmap.recycle()
-
-        // Crop directly from high-res uprightBitmap so distant vehicles keep maximum sharpness
-        val frame = buildInferenceFrame(uprightBitmap, latencyProfile, localDetector)
-
-        return PreparedCapture(
-            frame = frame,
-            savedPhotoPath = targetFile.absolutePath
+    private fun readExifOrientation(file: File): Int = runCatching {
+        ExifInterface(file.absolutePath).getAttributeInt(
+            ExifInterface.TAG_ORIENTATION,
+            ExifInterface.ORIENTATION_NORMAL
         )
+    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+    private fun stampMissingExifNonDestructively(file: File, capturedAtEpochMs: Long) {
+        runCatching {
+            val exif = ExifInterface(file.absolutePath)
+            val dateStr = formatExifDateTime(capturedAtEpochMs)
+            val subSec = formatExifSubSec(capturedAtEpochMs)
+            val tzOffset = formatExifTimezoneOffset(capturedAtEpochMs)
+
+            if (exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL).isNullOrBlank()) {
+                exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, dateStr)
+                exif.setAttribute(ExifInterface.TAG_SUBSEC_TIME_ORIGINAL, subSec)
+                exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL, tzOffset)
+            }
+            if (exif.getAttribute(ExifInterface.TAG_DATETIME_DIGITIZED).isNullOrBlank()) {
+                exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, dateStr)
+                exif.setAttribute(ExifInterface.TAG_SUBSEC_TIME_DIGITIZED, subSec)
+                exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_DIGITIZED, tzOffset)
+            }
+            if (exif.getAttribute(ExifInterface.TAG_DATETIME).isNullOrBlank()) {
+                exif.setAttribute(ExifInterface.TAG_DATETIME, dateStr)
+                exif.setAttribute(ExifInterface.TAG_SUBSEC_TIME, subSec)
+                exif.setAttribute(ExifInterface.TAG_OFFSET_TIME, tzOffset)
+            }
+            if (exif.getAttribute(ExifInterface.TAG_MAKE).isNullOrBlank() && Build.MANUFACTURER.isNotBlank()) {
+                exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
+            }
+            if (exif.getAttribute(ExifInterface.TAG_MODEL).isNullOrBlank() && Build.MODEL.isNotBlank()) {
+                exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
+            }
+            exif.setAttribute(ExifInterface.TAG_SOFTWARE, APP_SOFTWARE_TAG)
+            exif.saveAttributes()
+        }
+    }
+
+    private fun writeFullLiveExif(file: File, metadata: ImageCaptureExifMetadata) {
+        runCatching {
+            val exif = ExifInterface(file.absolutePath)
+            val dateStr = formatExifDateTime(metadata.capturedAtEpochMs)
+            val subSec = formatExifSubSec(metadata.capturedAtEpochMs)
+            val tzOffset = formatExifTimezoneOffset(metadata.capturedAtEpochMs)
+
+            exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+            exif.setAttribute(ExifInterface.TAG_DATETIME, dateStr)
+            exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, dateStr)
+            exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, dateStr)
+            exif.setAttribute(ExifInterface.TAG_SUBSEC_TIME, subSec)
+            exif.setAttribute(ExifInterface.TAG_SUBSEC_TIME_ORIGINAL, subSec)
+            exif.setAttribute(ExifInterface.TAG_SUBSEC_TIME_DIGITIZED, subSec)
+            exif.setAttribute(ExifInterface.TAG_OFFSET_TIME, tzOffset)
+            exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL, tzOffset)
+            exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_DIGITIZED, tzOffset)
+            if (Build.MANUFACTURER.isNotBlank()) {
+                exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
+            }
+            if (Build.MODEL.isNotBlank()) {
+                exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
+            }
+            exif.setAttribute(ExifInterface.TAG_SOFTWARE, APP_SOFTWARE_TAG)
+
+            metadata.focalLengthMm?.let { focal ->
+                formatExifFocalLengthRational(focal)?.let {
+                    exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, it)
+                }
+            }
+            metadata.focalLength35mmEquiv?.takeIf { it > 0 }?.let { equiv ->
+                exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, equiv.toString())
+            }
+            metadata.fNumber?.takeIf { it.isFinite() && it > 0f }?.let { aperture ->
+                exif.setAttribute(ExifInterface.TAG_F_NUMBER, String.format(Locale.US, "%.2f", aperture))
+            }
+            metadata.exposureTimeNs?.let { ns ->
+                formatExifExposureTimeSeconds(ns)?.let {
+                    exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, it)
+                }
+            }
+            metadata.isoSensitivity?.takeIf { it > 0 }?.let { iso ->
+                exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, iso.toString())
+            }
+            metadata.digitalZoomRatio?.takeIf { it.isFinite() && it > 1.005f }?.let { zoom ->
+                exif.setAttribute(ExifInterface.TAG_DIGITAL_ZOOM_RATIO, String.format(Locale.US, "%.2f", zoom))
+            }
+            exif.saveAttributes()
+        }
+    }
+
+    internal fun isJpegHeader(bytes: ByteArray): Boolean =
+        bytes.size >= 3 &&
+            (bytes[0].toInt() and 0xFF) == 0xFF &&
+            (bytes[1].toInt() and 0xFF) == 0xD8 &&
+            (bytes[2].toInt() and 0xFF) == 0xFF
+
+    internal fun formatExifDateTime(
+        epochMs: Long,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): String {
+        val sdf = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US)
+        sdf.timeZone = timeZone
+        return sdf.format(Date(epochMs))
+    }
+
+    internal fun formatExifSubSec(epochMs: Long): String {
+        val ms = ((epochMs % 1000L) + 1000L) % 1000L
+        return String.format(Locale.US, "%03d", ms)
+    }
+
+    internal fun formatExifTimezoneOffset(
+        epochMs: Long,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): String {
+        val offsetMs = timeZone.getOffset(epochMs)
+        val sign = if (offsetMs >= 0) "+" else "-"
+        val totalMinutes = abs(offsetMs) / 60_000
+        val hours = totalMinutes / 60
+        val minutes = totalMinutes % 60
+        return String.format(Locale.US, "%s%02d:%02d", sign, hours, minutes)
+    }
+
+    internal fun formatExifFocalLengthRational(focalLengthMm: Float): String? {
+        if (!focalLengthMm.isFinite() || focalLengthMm <= 0f) return null
+        val hundredths = (focalLengthMm * 100f).roundToInt().coerceAtLeast(1)
+        return "$hundredths/100"
+    }
+
+    internal fun formatExifExposureTimeSeconds(exposureTimeNs: Long): String? {
+        if (exposureTimeNs <= 0L) return null
+        val seconds = exposureTimeNs.toDouble() / 1_000_000_000.0
+        return String.format(Locale.US, "%.6f", seconds)
     }
 
     private fun buildInferenceFrame(
@@ -258,18 +483,6 @@ object ImagePreprocessor {
         val sampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxEdge)
         val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sampleSize }
         return BitmapFactory.decodeFile(file.absolutePath, decodeOptions)
-    }
-
-    private fun decodeSampledBitmapFromUri(context: Context, uri: Uri, maxEdge: Int): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        context.contentResolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, bounds)
-        }
-        val sampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxEdge)
-        val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        return context.contentResolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, decodeOptions)
-        }
     }
 
     private fun computeInSampleSize(width: Int, height: Int, maxEdge: Int): Int {
