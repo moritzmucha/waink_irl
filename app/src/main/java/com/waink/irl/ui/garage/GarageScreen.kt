@@ -1,6 +1,9 @@
 package com.waink.irl.ui.garage
 
+import android.Manifest
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -33,10 +36,12 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.RestoreFromTrash
+import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -60,6 +65,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -67,6 +73,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import com.waink.irl.data.export.GalleryExporter
 import com.waink.irl.data.local.SightingRepository
 import com.waink.irl.data.preferences.AppSettings
 import com.waink.irl.domain.model.MarketCurrency
@@ -99,9 +106,11 @@ fun GarageScreen(
     viewModel: GarageViewModel,
     onBack: () -> Unit
 ) {
+    val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val binnedSightings by viewModel.binnedSightings.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val exportState by viewModel.exportState.collectAsStateWithLifecycle()
 
     var openedSightingId by remember { mutableStateOf<Long?>(null) }
     var isViewingBin by remember { mutableStateOf(false) }
@@ -109,6 +118,19 @@ fun GarageScreen(
     var pendingMoveToBin by remember { mutableStateOf<VehicleSighting?>(null) }
     var pendingPermanentDelete by remember { mutableStateOf<VehicleSighting?>(null) }
     var showEmptyBinConfirm by remember { mutableStateOf(false) }
+    var showExportAllConfirm by remember { mutableStateOf(false) }
+    var exportPermissionDenied by remember { mutableStateOf(false) }
+
+    val legacyWritePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            exportPermissionDenied = false
+            viewModel.exportAllToGallery()
+        } else {
+            exportPermissionDenied = true
+        }
+    }
 
     val binnedPaths = remember(binnedSightings) { binnedSightings.map { it.photoPath }.distinct() }
     val binFileSizesByPath by produceState<Map<String, Long>>(initialValue = emptyMap(), key1 = binnedPaths) {
@@ -179,6 +201,43 @@ fun GarageScreen(
                             )
                         }
 
+                        // Export all Garage photos to Pictures/WAiNK_irl
+                        val isExporting = exportState is GarageExportState.Exporting
+                        if (uiState.totalCount > 0) {
+                            Surface(
+                                modifier = Modifier.clickable(enabled = !isExporting) {
+                                    exportPermissionDenied = false
+                                    showExportAllConfirm = true
+                                },
+                                shape = CutCornerShape(topStart = 8.dp, bottomEnd = 8.dp),
+                                color = HudColors.SurfaceDark,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isExporting) HudColors.CashEmerald else HudColors.HairlineBorder
+                                )
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (isExporting) {
+                                        CircularProgressIndicator(
+                                            color = HudColors.CashEmerald,
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Default.SaveAlt,
+                                            contentDescription = "Export all to Gallery",
+                                            tint = HudColors.CashEmerald,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         // Bin quick-access button with live count badge
                         val hasBinned = binnedSightings.isNotEmpty()
                         Surface(
@@ -236,6 +295,87 @@ fun GarageScreen(
                             StatBlock(label = "BIKES", value = uiState.motorcycleCount.toString(), color = HudColors.AmberGold)
                             StatBlock(label = "OTHER", value = uiState.otherVehicleCount.toString(), color = HudColors.NeonMagenta)
                             StatBlock(label = "EST. FLEET", value = uiState.fleetValueSummary, color = HudColors.CashEmerald)
+                        }
+                    }
+
+                    // Export progress / status banner
+                    when (val exp = exportState) {
+                        is GarageExportState.Exporting -> {
+                            Surface(
+                                shape = CutCornerShape(topStart = 10.dp, bottomEnd = 10.dp),
+                                color = HudColors.SurfaceDark,
+                                border = BorderStroke(1.dp, HudColors.CashEmerald.copy(alpha = 0.6f))
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    CircularProgressIndicator(
+                                        color = HudColors.CashEmerald,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "Exporting ${exp.completed} / ${exp.total} to Pictures/${GalleryExporter.ALBUM_FOLDER}...",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = HudColors.TextPrimary
+                                    )
+                                }
+                            }
+                        }
+
+                        is GarageExportState.Completed -> {
+                            val accent = if (exp.isError) HudColors.AlertCrimson else HudColors.CashEmerald
+                            Surface(
+                                modifier = Modifier.clickable { viewModel.dismissExportStatus() },
+                                shape = CutCornerShape(topStart = 10.dp, bottomEnd = 10.dp),
+                                color = HudColors.SurfaceDark,
+                                border = BorderStroke(1.dp, accent.copy(alpha = 0.65f))
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = exp.message,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = accent,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Dismiss",
+                                        tint = HudColors.TextMuted,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        GarageExportState.Idle -> Unit
+                    }
+
+                    if (exportPermissionDenied) {
+                        Surface(
+                            modifier = Modifier.clickable { exportPermissionDenied = false },
+                            shape = CutCornerShape(topStart = 10.dp, bottomEnd = 10.dp),
+                            color = HudColors.SurfaceDark,
+                            border = BorderStroke(1.dp, HudColors.AlertCrimson.copy(alpha = 0.65f))
+                        ) {
+                            Text(
+                                text = "Storage permission is required to export photos to Gallery on this Android version.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = HudColors.AlertCrimson,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 9.dp)
+                            )
                         }
                     }
 
@@ -441,6 +581,40 @@ fun GarageScreen(
             },
             dismissButton = {
                 TextButton(onClick = { pendingPermanentDelete = null }) {
+                    Text("CANCEL", color = HudColors.TextPrimary)
+                }
+            }
+        )
+    }
+
+    if (showExportAllConfirm) {
+        AlertDialog(
+            onDismissRequest = { showExportAllConfirm = false },
+            containerColor = HudColors.SurfaceDark,
+            titleContentColor = HudColors.TextPrimary,
+            textContentColor = HudColors.TextSecondary,
+            title = { Text("Export to Gallery?") },
+            text = {
+                Text(
+                    "Save all ${uiState.totalCount} Garage ${if (uiState.totalCount == 1) "photo" else "photos"} in full quality (with EXIF and location) to Pictures/${GalleryExporter.ALBUM_FOLDER}? Photos already saved there will be skipped."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showExportAllConfirm = false
+                        if (GalleryExporter.hasExportPermission(context)) {
+                            viewModel.exportAllToGallery()
+                        } else {
+                            legacyWritePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                        }
+                    }
+                ) {
+                    Text("EXPORT", color = HudColors.CashEmerald)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showExportAllConfirm = false }) {
                     Text("CANCEL", color = HudColors.TextPrimary)
                 }
             }
@@ -901,6 +1075,7 @@ private fun BinnedSightingPreviewOverlay(
         PhotoFileInfoBottomSheet(
             photoPath = sighting.photoPath,
             mapPinLabel = "${result.make} ${result.fullModelTitle}".trim(),
+            capturedAtEpochMs = sighting.capturedAtEpochMs,
             onDismiss = { showFileInfoSheet = false }
         )
     }
@@ -1203,6 +1378,7 @@ private fun SightingDetailPagerOverlay(
         PhotoFileInfoBottomSheet(
             photoPath = sighting.photoPath,
             mapPinLabel = "${sighting.recognition.make} ${sighting.recognition.fullModelTitle}".trim(),
+            capturedAtEpochMs = sighting.capturedAtEpochMs,
             onDismiss = { fileInfoSighting = null }
         )
     }

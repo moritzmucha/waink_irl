@@ -1,10 +1,13 @@
 package com.waink.irl.ui.components
 
+import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -23,19 +26,28 @@ import androidx.compose.foundation.shape.CutCornerShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Map
+import androidx.compose.material.icons.filled.SaveAlt
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -44,8 +56,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.exifinterface.media.ExifInterface
+import com.waink.irl.data.export.GalleryExporter
+import com.waink.irl.data.export.SingleExportOutcome
 import com.waink.irl.ui.theme.HudColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.URLEncoder
@@ -380,12 +395,46 @@ suspend fun readPhotoFileInfo(photoPath: String): PhotoFileInfo = withContext(Di
 fun PhotoFileInfoBottomSheet(
     photoPath: String,
     onDismiss: () -> Unit,
-    mapPinLabel: String? = null
+    mapPinLabel: String? = null,
+    capturedAtEpochMs: Long? = null
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val info by produceState<PhotoFileInfo?>(initialValue = null, key1 = photoPath) {
         value = readPhotoFileInfo(photoPath)
+    }
+
+    var isExporting by remember(photoPath) { mutableStateOf(false) }
+    var exportOutcome by remember(photoPath) { mutableStateOf<SingleExportOutcome?>(null) }
+    var exportPermissionDenied by remember(photoPath) { mutableStateOf(false) }
+
+    fun runExport() {
+        if (isExporting) return
+        exportPermissionDenied = false
+        isExporting = true
+        scope.launch {
+            val timestamp = capturedAtEpochMs
+                ?: File(photoPath).lastModified().takeIf { it > 0L }
+                ?: System.currentTimeMillis()
+            exportOutcome = GalleryExporter.exportPhoto(
+                context = context,
+                photoPath = photoPath,
+                capturedAtEpochMs = timestamp,
+                vehicleLabel = mapPinLabel
+            )
+            isExporting = false
+        }
+    }
+
+    val legacyWritePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            runExport()
+        } else {
+            exportPermissionDenied = true
+        }
     }
 
     ModalBottomSheet(
@@ -637,6 +686,87 @@ fun PhotoFileInfoBottomSheet(
                         text = "No camera EXIF metadata embedded in this image.",
                         style = MaterialTheme.typography.bodySmall,
                         color = HudColors.TextMuted
+                    )
+                }
+
+                // Export full-resolution JPEG + EXIF/GPS to Pictures/WAiNK_irl
+                val alreadyDone = exportOutcome == SingleExportOutcome.EXPORTED ||
+                    exportOutcome == SingleExportOutcome.ALREADY_EXISTS
+                if (alreadyDone) {
+                    OutlinedButton(
+                        onClick = {},
+                        enabled = false,
+                        modifier = Modifier.fillMaxWidth(),
+                        border = BorderStroke(1.dp, HudColors.CashEmerald.copy(alpha = 0.65f)),
+                        shape = CutCornerShape(topStart = 10.dp, bottomEnd = 10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Check,
+                            contentDescription = null,
+                            tint = HudColors.CashEmerald,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (exportOutcome == SingleExportOutcome.ALREADY_EXISTS) {
+                                "ALREADY IN PICTURES/${GalleryExporter.ALBUM_FOLDER}"
+                            } else {
+                                "SAVED TO PICTURES/${GalleryExporter.ALBUM_FOLDER}"
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                            color = HudColors.CashEmerald
+                        )
+                    }
+                } else {
+                    Button(
+                        onClick = {
+                            if (GalleryExporter.hasExportPermission(context)) {
+                                runExport()
+                            } else {
+                                legacyWritePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                            }
+                        },
+                        enabled = !isExporting,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = HudColors.CashEmerald,
+                            contentColor = HudColors.Obsidian
+                        ),
+                        shape = CutCornerShape(topStart = 10.dp, bottomEnd = 10.dp)
+                    ) {
+                        if (isExporting) {
+                            CircularProgressIndicator(
+                                color = HudColors.Obsidian,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("SAVING TO GALLERY...", style = MaterialTheme.typography.labelLarge)
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.SaveAlt,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("SAVE TO GALLERY", style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                }
+
+                if (exportPermissionDenied) {
+                    Text(
+                        text = "Storage permission is required to save photos to the Gallery on this Android version.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = HudColors.AlertCrimson
+                    )
+                } else if (exportOutcome == SingleExportOutcome.FAILED ||
+                    exportOutcome == SingleExportOutcome.MISSING_SOURCE
+                ) {
+                    Text(
+                        text = "Could not export photo to Gallery. Please try again.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = HudColors.AlertCrimson
                     )
                 }
             }

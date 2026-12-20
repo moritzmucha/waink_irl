@@ -756,6 +756,7 @@ fun ScannerScreen(
         PhotoFileInfoBottomSheet(
             photoPath = resultPhaseForInfo.photoPath,
             mapPinLabel = pinLabel,
+            capturedAtEpochMs = resultPhaseForInfo.capturedAtEpochMs,
             onDismiss = { showFileInfoSheet = false }
         )
     }

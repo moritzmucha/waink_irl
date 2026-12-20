@@ -1,9 +1,12 @@
 package com.waink.irl.ui.garage
 
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.waink.irl.WainkApplication
+import com.waink.irl.data.export.GalleryExporter
 import com.waink.irl.data.local.SightingRepository
 import com.waink.irl.data.preferences.AppSettings
 import com.waink.irl.data.preferences.SettingsRepository
@@ -37,6 +40,12 @@ enum class GarageFilter(val label: String) {
     OTHER("OTHER")
 }
 
+sealed interface GarageExportState {
+    data object Idle : GarageExportState
+    data class Exporting(val completed: Int, val total: Int) : GarageExportState
+    data class Completed(val message: String, val isError: Boolean = false) : GarageExportState
+}
+
 data class GarageUiState(
     val sightings: List<VehicleSighting> = emptyList(),
     val filter: GarageFilter = GarageFilter.ALL,
@@ -51,11 +60,12 @@ data class GarageUiState(
 )
 
 class GarageViewModel(
+    application: Application,
     private val sightingRepository: SightingRepository,
     private val settingsRepository: SettingsRepository,
     private val localDetector: LocalVehicleDetector,
     private val coordinator: VehicleRecognitionCoordinator
-) : ViewModel() {
+) : AndroidViewModel(application) {
 
     val settings: StateFlow<AppSettings> = settingsRepository.settingsFlow.stateIn(
         scope = viewModelScope,
@@ -79,7 +89,10 @@ class GarageViewModel(
     private val _searchQuery = MutableStateFlow("")
     private val _reappraisingSightingId = MutableStateFlow<Long?>(null)
     private val _reappraiseError = MutableStateFlow<String?>(null)
+    private val _exportState = MutableStateFlow<GarageExportState>(GarageExportState.Idle)
+    val exportState: StateFlow<GarageExportState> = _exportState.asStateFlow()
     private var activeReappraiseJob: Job? = null
+    private var activeExportJob: Job? = null
 
     val uiState: StateFlow<GarageUiState> = combine(
         sightingRepository.sightingsFlow,
@@ -231,6 +244,44 @@ class GarageViewModel(
         _reappraiseError.value = null
     }
 
+    fun exportAllToGallery() {
+        if (activeExportJob?.isActive == true) return
+        activeExportJob = viewModelScope.launch {
+            val allSightings = sightingRepository.sightingsFlow.first()
+            if (allSightings.isEmpty()) {
+                _exportState.value = GarageExportState.Completed("No photos to export.")
+                return@launch
+            }
+            _exportState.value = GarageExportState.Exporting(0, allSightings.size)
+            try {
+                val summary = GalleryExporter.exportSightings(
+                    context = getApplication(),
+                    sightings = allSightings,
+                    onProgress = { done, total ->
+                        _exportState.value = GarageExportState.Exporting(done, total)
+                    }
+                )
+                _exportState.value = GarageExportState.Completed(
+                    message = summary.formatStatusMessage(),
+                    isError = summary.exportedCount == 0 && summary.failedCount > 0
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _exportState.value = GarageExportState.Completed(
+                    message = "Export failed: ${e.message ?: "unknown error"}",
+                    isError = true
+                )
+            }
+        }
+    }
+
+    fun dismissExportStatus() {
+        if (_exportState.value !is GarageExportState.Exporting) {
+            _exportState.value = GarageExportState.Idle
+        }
+    }
+
     private fun computeFleetValueSummary(sightings: List<VehicleSighting>): String {
         if (sightings.isEmpty()) return CurrencyFormatter.format(0L, MarketCurrency.USD)
         val byCurrency = sightings.groupBy { it.recognition.currency }
@@ -254,6 +305,7 @@ class GarageViewModel(
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
                     val container = application.container
                     return GarageViewModel(
+                        application = application,
                         sightingRepository = container.sightingRepository,
                         settingsRepository = container.settingsRepository,
                         localDetector = container.localVehicleDetector,
