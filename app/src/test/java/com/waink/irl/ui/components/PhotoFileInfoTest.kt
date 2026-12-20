@@ -50,4 +50,20 @@ class PhotoFileInfoTest {
         assertEquals("35.6762° N, 139.6503° E", PhotoFileInfoFormatter.formatGpsCoordinates(35.6762, 139.6503))
         assertEquals("33.8688° S, 151.2093° W", PhotoFileInfoFormatter.formatGpsCoordinates(-33.8688, -151.2093))
     }
+
+    @Test
+    fun buildGeoMapUri_formatsStandardGeoIntentAndOsmFallback() {
+        assertEquals(
+            "geo:35.676200,139.650300?q=35.676200,139.650300",
+            PhotoFileInfoFormatter.buildGeoMapUri(35.6762, 139.6503)
+        )
+        assertEquals(
+            "geo:35.676200,139.650300?q=35.676200,139.650300(Test%20Coupe)",
+            PhotoFileInfoFormatter.buildGeoMapUri(35.6762, 139.6503, "Test Coupe")
+        )
+        assertEquals(
+            "https://www.openstreetmap.org/?mlat=35.676200&mlon=139.650300#map=16/35.676200/139.650300",
+            PhotoFileInfoFormatter.buildOpenStreetMapUrl(35.6762, 139.6503)
+        )
+    }
 }

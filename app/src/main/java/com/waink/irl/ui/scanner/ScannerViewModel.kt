@@ -9,6 +9,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.waink.irl.WainkApplication
 import com.waink.irl.data.local.SightingRepository
+import com.waink.irl.data.location.GeoTag
 import com.waink.irl.data.preferences.AppSettings
 import com.waink.irl.data.preferences.CameraFlashMode
 import com.waink.irl.data.preferences.CaptureMode
@@ -978,7 +979,7 @@ class ScannerViewModel(
         _liveTracking.value = updated
     }
 
-    fun onPhotoFileCaptured(tempFile: File) {
+    fun onPhotoFileCaptured(tempFile: File, geoTag: GeoTag? = null) {
         resetLiveTracking()
         activeScanJob?.cancel()
         activeScanJob = viewModelScope.launch {
@@ -991,7 +992,8 @@ class ScannerViewModel(
                     sourceFile = tempFile,
                     latencyProfile = profile,
                     localDetector = localDetector,
-                    capturedAtEpochMs = capturedAtEpochMs
+                    capturedAtEpochMs = capturedAtEpochMs,
+                    geoTag = geoTag
                 )
                 pendingUnloggedPhotoPath = prepared.savedPhotoPath
                 _phase.value = ScannerPhase.Analyzing(photoPath = prepared.savedPhotoPath)

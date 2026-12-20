@@ -22,6 +22,7 @@ import androidx.camera.core.Preview
 import androidx.camera.core.SurfaceOutput
 import androidx.camera.core.SurfaceProcessor
 import androidx.camera.core.SurfaceRequest
+import com.waink.irl.data.location.GeoTag
 import com.waink.irl.data.recognition.ImageCaptureExifMetadata
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
@@ -58,7 +59,8 @@ internal class LiveOpticalMetadata {
 
     fun snapshot(
         capturedAtEpochMs: Long,
-        activeLens: CameraLensOption?
+        activeLens: CameraLensOption?,
+        geoTag: GeoTag? = null
     ): ImageCaptureExifMetadata {
         val focal = focalLengthMm ?: activeLens?.physicalFocalLengthMm
         val baseNativeZoom = (activeLens?.targetNativeZoomRatio ?: 1f).coerceAtLeast(0.01f)
@@ -72,7 +74,8 @@ internal class LiveOpticalMetadata {
             fNumber = fNumber,
             exposureTimeNs = exposureTimeNs,
             isoSensitivity = isoSensitivity,
-            digitalZoomRatio = digitalZoom
+            digitalZoomRatio = digitalZoom,
+            geoTag = geoTag
         )
     }
 

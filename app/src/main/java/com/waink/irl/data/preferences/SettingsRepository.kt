@@ -42,7 +42,7 @@ enum class AiProvider(
         displayName = "Google Gemini",
         shortLabel = "Gemini",
         defaultBaseUrl = "https://generativelanguage.googleapis.com",
-        apiKeyLabel = "Gemini API Key",
+        apiKeyLabel = "Gemini API key",
         apiKeyPlaceholder = "AIza...",
         requiresApiKey = true,
         recognitionProvider = RecognitionProvider.GEMINI
@@ -52,7 +52,7 @@ enum class AiProvider(
         displayName = "OpenAI",
         shortLabel = "OpenAI",
         defaultBaseUrl = "https://api.openai.com/v1",
-        apiKeyLabel = "OpenAI API Key",
+        apiKeyLabel = "OpenAI API key",
         apiKeyPlaceholder = "sk-...",
         requiresApiKey = true,
         recognitionProvider = RecognitionProvider.OPENAI
@@ -62,7 +62,7 @@ enum class AiProvider(
         displayName = "OpenRouter",
         shortLabel = "OpenRouter",
         defaultBaseUrl = "https://openrouter.ai/api/v1",
-        apiKeyLabel = "OpenRouter API Key",
+        apiKeyLabel = "OpenRouter API key",
         apiKeyPlaceholder = "sk-or-...",
         requiresApiKey = true,
         recognitionProvider = RecognitionProvider.OPENROUTER
@@ -72,17 +72,17 @@ enum class AiProvider(
         displayName = "Groq",
         shortLabel = "Groq",
         defaultBaseUrl = "https://api.groq.com/openai/v1",
-        apiKeyLabel = "Groq API Key",
+        apiKeyLabel = "Groq API key",
         apiKeyPlaceholder = "gsk_...",
         requiresApiKey = true,
         recognitionProvider = RecognitionProvider.GROQ
     ),
     CUSTOM(
         wireValue = "CUSTOM",
-        displayName = "Custom Endpoint",
+        displayName = "Custom endpoint",
         shortLabel = "Custom",
         defaultBaseUrl = "http://192.168.1.100:11434/v1",
-        apiKeyLabel = "API Key (Optional for Local)",
+        apiKeyLabel = "API key (optional for local)",
         apiKeyPlaceholder = "Optional bearer token...",
         requiresApiKey = false,
         recognitionProvider = RecognitionProvider.CUSTOM
@@ -340,6 +340,7 @@ data class AppSettings(
     val availableModels: List<VisionModelSpec> = VisionModelSpec.defaultPresets(AiProvider.GEMINI),
     val demoModeEnabled: Boolean = BuildConfig.DEFAULT_GEMINI_API_KEY.isBlank(),
     val autoLogSightings: Boolean = true,
+    val geotagPhotos: Boolean = false,
     val confirmBeforeDelete: Boolean = true,
     val cameraFlashMode: CameraFlashMode = CameraFlashMode.AUTO,
     val latencyProfile: LatencyProfile = LatencyProfile.ACCURATE,
@@ -379,6 +380,7 @@ class SettingsRepository(private val context: Context) {
         val CUSTOM_BASE_URL = stringPreferencesKey("custom_base_url")
         val DEMO_MODE_ENABLED = booleanPreferencesKey("demo_mode_enabled")
         val AUTO_LOG_SIGHTINGS = booleanPreferencesKey("auto_log_sightings")
+        val GEOTAG_PHOTOS = booleanPreferencesKey("geotag_photos")
         val CONFIRM_BEFORE_DELETE = booleanPreferencesKey("confirm_before_delete")
         val CAMERA_FLASH_MODE = stringPreferencesKey("camera_flash_mode")
         val LATENCY_PROFILE = stringPreferencesKey("latency_profile")
@@ -456,6 +458,7 @@ class SettingsRepository(private val context: Context) {
                 availableModels = cachedModels,
                 demoModeEnabled = prefs[Keys.DEMO_MODE_ENABLED] ?: demoDefault,
                 autoLogSightings = prefs[Keys.AUTO_LOG_SIGHTINGS] ?: true,
+                geotagPhotos = prefs[Keys.GEOTAG_PHOTOS] ?: false,
                 confirmBeforeDelete = prefs[Keys.CONFIRM_BEFORE_DELETE] ?: true,
                 cameraFlashMode = CameraFlashMode.fromWire(prefs[Keys.CAMERA_FLASH_MODE]),
                 latencyProfile = LatencyProfile.fromWire(prefs[Keys.LATENCY_PROFILE]),
@@ -546,6 +549,12 @@ class SettingsRepository(private val context: Context) {
     suspend fun setAutoLogSightings(enabled: Boolean) {
         context.settingsDataStore.edit { prefs ->
             prefs[Keys.AUTO_LOG_SIGHTINGS] = enabled
+        }
+    }
+
+    suspend fun setGeotagPhotos(enabled: Boolean) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.GEOTAG_PHOTOS] = enabled
         }
     }
 

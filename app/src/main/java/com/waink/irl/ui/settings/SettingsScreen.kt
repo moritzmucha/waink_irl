@@ -1,5 +1,8 @@
 package com.waink.irl.ui.settings
 
+import android.Manifest
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -50,6 +53,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -57,10 +61,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.waink.irl.data.location.LocationSnapshotProvider
 import com.waink.irl.data.preferences.AiProvider
 import com.waink.irl.data.preferences.CaptureMode
 import com.waink.irl.data.preferences.LatencyProfile
@@ -75,12 +84,39 @@ fun SettingsScreen(
     viewModel: SettingsViewModel,
     onBack: () -> Unit
 ) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val sightingCount by viewModel.sightingCount.collectAsStateWithLifecycle()
     val isLoadingModels by viewModel.isLoadingModels.collectAsStateWithLifecycle()
     val modelsStatusMessage by viewModel.modelsStatusMessage.collectAsStateWithLifecycle()
     val pendingCurrencyConversion by viewModel.pendingCurrencyConversion.collectAsStateWithLifecycle()
     val conversionStatusMessage by viewModel.conversionStatusMessage.collectAsStateWithLifecycle()
+
+    var hasLocationPermission by remember {
+        mutableStateOf(LocationSnapshotProvider.hasLocationPermission(context))
+    }
+    var isSystemLocationEnabled by remember {
+        mutableStateOf(LocationSnapshotProvider.isSystemLocationEnabled(context))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasLocationPermission = LocationSnapshotProvider.hasLocationPermission(context)
+                isSystemLocationEnabled = LocationSnapshotProvider.isSystemLocationEnabled(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        hasLocationPermission = results[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            results[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        isSystemLocationEnabled = LocationSnapshotProvider.isSystemLocationEnabled(context)
+    }
 
     var apiKeyDraft by remember { mutableStateOf(settings.activeApiKey) }
     var customBaseUrlDraft by remember { mutableStateOf(settings.customBaseUrl) }
@@ -232,7 +268,7 @@ fun SettingsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Offline Demo Mode",
+                                text = "Offline demo mode",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = HudColors.TextPrimary
                             )
@@ -294,7 +330,7 @@ fun SettingsScreen(
                             },
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true,
-                            label = { Text("OpenAI-Compatible Base URL") },
+                            label = { Text("OpenAI-compatible base URL") },
                             placeholder = { Text(AiProvider.CUSTOM.defaultBaseUrl) },
                             leadingIcon = {
                                 Icon(
@@ -565,7 +601,7 @@ fun SettingsScreen(
                                     onValueChange = { customModelDraft = it },
                                     modifier = Modifier.weight(1f),
                                     singleLine = true,
-                                    label = { Text("Custom Model ID") },
+                                    label = { Text("Custom model ID") },
                                     placeholder = { Text(activeProvider.defaultBaseUrl.let { settings.activeModel.modelId }) },
                                     colors = OutlinedTextFieldDefaults.colors(
                                         focusedBorderColor = HudColors.ElectricCyan,
@@ -650,14 +686,60 @@ fun SettingsScreen(
             item {
                 SectionCard(title = "LOGGING") {
                     ToggleRow(
-                        title = "Auto-Log Spotted Vehicles",
+                        title = "Auto-log spotted vehicles",
                         subtitle = "Automatically save every recognized vehicle to your Garage log.",
                         checked = settings.autoLogSightings,
                         onCheckedChange = viewModel::setAutoLogSightings
                     )
 
                     ToggleRow(
-                        title = "Confirm Before Deleting",
+                        title = "Save location",
+                        subtitle = when {
+                            settings.geotagPhotos && !hasLocationPermission ->
+                                "Enabled, but location permission is currently missing."
+                            settings.geotagPhotos && !isSystemLocationEnabled ->
+                                "Enabled — paused while phone Location is turned off."
+                            else ->
+                                "Embed GPS coordinates into saved photo EXIF metadata (off by default)."
+                        },
+                        checked = settings.geotagPhotos,
+                        onCheckedChange = { enable ->
+                            viewModel.setGeotagPhotos(enable)
+                            if (enable && !LocationSnapshotProvider.hasLocationPermission(context)) {
+                                locationPermissionLauncher.launch(
+                                    arrayOf(
+                                        Manifest.permission.ACCESS_FINE_LOCATION,
+                                        Manifest.permission.ACCESS_COARSE_LOCATION
+                                    )
+                                )
+                            }
+                        }
+                    )
+
+                    if (settings.geotagPhotos && !hasLocationPermission) {
+                        OutlinedButton(
+                            onClick = {
+                                locationPermissionLauncher.launch(
+                                    arrayOf(
+                                        Manifest.permission.ACCESS_FINE_LOCATION,
+                                        Manifest.permission.ACCESS_COARSE_LOCATION
+                                    )
+                                )
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            border = BorderStroke(1.dp, HudColors.ElectricCyan.copy(alpha = 0.65f)),
+                            shape = CutCornerShape(topStart = 8.dp, bottomEnd = 8.dp)
+                        ) {
+                            Text(
+                                text = "GRANT LOCATION PERMISSION",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = HudColors.ElectricCyan
+                            )
+                        }
+                    }
+
+                    ToggleRow(
+                        title = "Confirm before deleting",
                         subtitle = "Ask before moving sightings to the Bin (auto-deletes after 30 days).",
                         checked = settings.confirmBeforeDelete,
                         onCheckedChange = viewModel::setConfirmBeforeDelete

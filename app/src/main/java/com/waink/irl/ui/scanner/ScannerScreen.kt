@@ -121,6 +121,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.waink.irl.LocalHardwareCameraKeyHost
+import com.waink.irl.data.location.GeoTag
+import com.waink.irl.data.location.LocationSnapshotProvider
 import com.waink.irl.data.preferences.CameraFlashMode
 import com.waink.irl.data.preferences.CaptureMode
 import com.waink.irl.data.recognition.ImageCaptureExifMetadata
@@ -166,6 +168,12 @@ fun ScannerScreen(
     val phase by viewModel.phase.collectAsStateWithLifecycle()
     val liveTracking by viewModel.liveTracking.collectAsStateWithLifecycle()
 
+    val locationProvider = remember { LocationSnapshotProvider() }
+    var hasLocationPermission by remember {
+        mutableStateOf(LocationSnapshotProvider.hasLocationPermission(context))
+    }
+    var hasPromptedLocationThisSession by remember { mutableStateOf(false) }
+
     // Always clear in-memory live session when leaving Scanner (Garage, Settings, backgrounding)
     // so stale cached frames/banners can never resurface after deleting a sighting.
     DisposableEffect(lifecycleOwner) {
@@ -178,6 +186,28 @@ fun ScannerScreen(
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             viewModel.resetLiveTracking()
+        }
+    }
+
+    // Opt-in geotagging: keep a fresh cached GPS fix only while Scanner is resumed and setting is ON.
+    DisposableEffect(lifecycleOwner, settings.geotagPhotos) {
+        if (settings.geotagPhotos && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            locationProvider.startTracking(context)
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    hasLocationPermission = LocationSnapshotProvider.hasLocationPermission(context)
+                    if (settings.geotagPhotos) locationProvider.startTracking(context)
+                }
+                Lifecycle.Event.ON_PAUSE -> locationProvider.stopTracking()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            locationProvider.stopTracking()
         }
     }
 
@@ -194,6 +224,17 @@ fun ScannerScreen(
         hasCameraPermission = granted
     }
 
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val granted = results[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            results[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        hasLocationPermission = granted
+        if (granted && settings.geotagPhotos) {
+            locationProvider.startTracking(context)
+        }
+    }
+
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
@@ -205,6 +246,22 @@ fun ScannerScreen(
     LaunchedEffect(Unit) {
         if (!hasCameraPermission) {
             permissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    // If user previously enabled Save Location but permission was revoked or "Only this time" expired,
+    // automatically prompt once per session (after camera permission is settled) without touching their setting.
+    LaunchedEffect(hasCameraPermission, settings.geotagPhotos, hasLocationPermission) {
+        val currentPerm = LocationSnapshotProvider.hasLocationPermission(context)
+        hasLocationPermission = currentPerm
+        if (hasCameraPermission && settings.geotagPhotos && !currentPerm && !hasPromptedLocationThisSession) {
+            hasPromptedLocationThisSession = true
+            locationPermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                )
+            )
         }
     }
 
@@ -262,6 +319,7 @@ fun ScannerScreen(
 
     val latestPhase by rememberUpdatedState(phase)
     val latestCaptureMode by rememberUpdatedState(settings.captureMode)
+    val latestGeotagPhotos by rememberUpdatedState(settings.geotagPhotos)
     val latestHasCameraPermission by rememberUpdatedState(hasCameraPermission)
 
     fun triggerShutterCapture() {
@@ -271,13 +329,20 @@ fun ScannerScreen(
         }
         val capture = currentPreview()?.capture ?: return
         val tempFile = File(context.cacheDir, "capture_${System.currentTimeMillis()}.jpg")
-        val outputOptions = ImageCapture.OutputFileOptions.Builder(tempFile).build()
+        val captureLocation = if (latestGeotagPhotos) locationProvider.currentLocation(context) else null
+        val captureGeoTag = if (latestGeotagPhotos) locationProvider.currentGeoTag(context) else null
+        val metadata = ImageCapture.Metadata().apply {
+            location = captureLocation
+        }
+        val outputOptions = ImageCapture.OutputFileOptions.Builder(tempFile)
+            .setMetadata(metadata)
+            .build()
         capture.takePicture(
             outputOptions,
             ContextCompat.getMainExecutor(context),
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                    viewModel.onPhotoFileCaptured(tempFile)
+                    viewModel.onPhotoFileCaptured(tempFile, captureGeoTag)
                 }
 
                 override fun onError(exception: ImageCaptureException) {
@@ -367,6 +432,9 @@ fun ScannerScreen(
                         zoom = zoom,
                         liveAnalysisEnabled = settings.captureMode == CaptureMode.LIVE,
                         liveTargetHeightPx = settings.latencyProfile.liveStreamTargetHeightPx,
+                        resolveGeoTag = {
+                            if (latestGeotagPhotos) locationProvider.currentGeoTag(context) else null
+                        },
                         onLiveFrame = { bitmap, aspectRatio, rotation, version, exifMetadata ->
                             viewModel.processLiveAnalysisFrame(
                                 uprightBitmap = bitmap,
@@ -523,11 +591,16 @@ fun ScannerScreen(
             }
         }
 
-        // 2. Top Layer: File info ("i") + Close ("X") on ResultReady (matching Garage viewer) OR Top HUD Bar
-        if (phase is ScannerPhase.ResultReady) {
+        // 2. Top Layer: Map (if geotagged) + File info ("i") + Close ("X") on ResultReady OR Top HUD Bar
+        val currentResultPhase = phase as? ScannerPhase.ResultReady
+        if (currentResultPhase != null) {
+            val pinLabel = currentResultPhase.recognition.takeIf { it.isVehicleDetected }
+                ?.let { "${it.make} ${it.fullModelTitle}".trim() }
             HudTopOverlayActions(
                 onInfoClick = { showFileInfoSheet = true },
                 onCloseClick = { viewModel.returnToCamera() },
+                photoPath = currentResultPhase.photoPath,
+                mapPinLabel = pinLabel,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .statusBarsPadding()
@@ -678,8 +751,11 @@ fun ScannerScreen(
 
     val resultPhaseForInfo = phase as? ScannerPhase.ResultReady
     if (showFileInfoSheet && resultPhaseForInfo != null) {
+        val pinLabel = resultPhaseForInfo.recognition.takeIf { it.isVehicleDetected }
+            ?.let { "${it.make} ${it.fullModelTitle}".trim() }
         PhotoFileInfoBottomSheet(
             photoPath = resultPhaseForInfo.photoPath,
+            mapPinLabel = pinLabel,
             onDismiss = { showFileInfoSheet = false }
         )
     }
@@ -708,6 +784,7 @@ private fun CameraPreviewLayer(
     zoom: ScannerZoomController,
     liveAnalysisEnabled: Boolean,
     liveTargetHeightPx: Int,
+    resolveGeoTag: () -> GeoTag?,
     onLiveFrame: (Bitmap, Float, Int, Long, ImageCaptureExifMetadata) -> Unit,
     onCameraBound: (BoundPreview?) -> Unit,
     onCameraError: (String) -> Unit,
@@ -716,6 +793,7 @@ private fun CameraPreviewLayer(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val latestFlashMode by rememberUpdatedState(flashMode)
+    val latestResolveGeoTag by rememberUpdatedState(resolveGeoTag)
     val latestOnLiveFrame by rememberUpdatedState(onLiveFrame)
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
 
@@ -879,7 +957,8 @@ private fun CameraPreviewLayer(
                         } else {
                             val exifMetadata = opticalMetadata.snapshot(
                                 capturedAtEpochMs = System.currentTimeMillis(),
-                                activeLens = zoom.activeLens
+                                activeLens = zoom.activeLens,
+                                geoTag = latestResolveGeoTag()
                             )
                             latestOnLiveFrame(
                                 uprightBitmap,

@@ -7,6 +7,7 @@ import android.graphics.Matrix
 import android.net.Uri
 import android.os.Build
 import androidx.exifinterface.media.ExifInterface
+import com.waink.irl.data.location.GeoTag
 import com.waink.irl.data.preferences.LatencyProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -32,7 +33,8 @@ data class ImageCaptureExifMetadata(
     val fNumber: Float? = null,
     val exposureTimeNs: Long? = null,
     val isoSensitivity: Int? = null,
-    val digitalZoomRatio: Float? = null
+    val digitalZoomRatio: Float? = null,
+    val geoTag: GeoTag? = null
 )
 
 /**
@@ -94,7 +96,8 @@ object ImagePreprocessor {
         sourceFile: File,
         latencyProfile: LatencyProfile = LatencyProfile.ACCURATE,
         localDetector: LocalVehicleDetector? = null,
-        capturedAtEpochMs: Long = System.currentTimeMillis()
+        capturedAtEpochMs: Long = System.currentTimeMillis(),
+        geoTag: GeoTag? = null
     ): PreparedCapture = withContext(Dispatchers.IO) {
         val targetFile = newSightingFile(context, capturedAtEpochMs)
 
@@ -102,7 +105,7 @@ object ImagePreprocessor {
         if (!sourceFile.renameTo(targetFile)) {
             sourceFile.copyTo(targetFile, overwrite = true)
         }
-        stampMissingExifNonDestructively(targetFile, capturedAtEpochMs)
+        stampMissingExifNonDestructively(targetFile, capturedAtEpochMs, geoTag)
 
         val orientation = readExifOrientation(targetFile)
         val decoded = decodeSampledBitmapFromFile(targetFile, MAX_SOURCE_EDGE_PX)
@@ -296,7 +299,11 @@ object ImagePreprocessor {
         )
     }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
 
-    private fun stampMissingExifNonDestructively(file: File, capturedAtEpochMs: Long) {
+    private fun stampMissingExifNonDestructively(
+        file: File,
+        capturedAtEpochMs: Long,
+        geoTag: GeoTag? = null
+    ) {
         runCatching {
             val exif = ExifInterface(file.absolutePath)
             val dateStr = formatExifDateTime(capturedAtEpochMs)
@@ -323,6 +330,9 @@ object ImagePreprocessor {
             }
             if (exif.getAttribute(ExifInterface.TAG_MODEL).isNullOrBlank() && Build.MODEL.isNotBlank()) {
                 exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
+            }
+            if (geoTag != null && geoTag.isValid() && exif.latLong == null) {
+                writeGeoTag(exif, geoTag)
             }
             exif.setAttribute(ExifInterface.TAG_SOFTWARE, APP_SOFTWARE_TAG)
             exif.saveAttributes()
@@ -376,7 +386,17 @@ object ImagePreprocessor {
             metadata.digitalZoomRatio?.takeIf { it.isFinite() && it > 1.005f }?.let { zoom ->
                 exif.setAttribute(ExifInterface.TAG_DIGITAL_ZOOM_RATIO, String.format(Locale.US, "%.2f", zoom))
             }
+            metadata.geoTag?.takeIf { it.isValid() }?.let { geo ->
+                writeGeoTag(exif, geo)
+            }
             exif.saveAttributes()
+        }
+    }
+
+    private fun writeGeoTag(exif: ExifInterface, geo: GeoTag) {
+        exif.setLatLong(geo.latitude, geo.longitude)
+        geo.altitudeMeters?.takeIf { it.isFinite() }?.let { altitude ->
+            exif.setAltitude(altitude)
         }
     }
 

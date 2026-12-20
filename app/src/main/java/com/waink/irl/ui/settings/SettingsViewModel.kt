@@ -244,6 +244,10 @@ class SettingsViewModel(
         viewModelScope.launch { settingsRepository.setAutoLogSightings(enabled) }
     }
 
+    fun setGeotagPhotos(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setGeotagPhotos(enabled) }
+    }
+
     fun setConfirmBeforeDelete(confirm: Boolean) {
         viewModelScope.launch { settingsRepository.setConfirmBeforeDelete(confirm) }
     }

@@ -800,6 +800,8 @@ private fun BinnedSightingPreviewOverlay(
         HudTopOverlayActions(
             onInfoClick = { showFileInfoSheet = true },
             onCloseClick = onDismiss,
+            photoPath = sighting.photoPath,
+            mapPinLabel = "${result.make} ${result.fullModelTitle}".trim(),
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .statusBarsPadding()
@@ -898,6 +900,7 @@ private fun BinnedSightingPreviewOverlay(
     if (showFileInfoSheet) {
         PhotoFileInfoBottomSheet(
             photoPath = sighting.photoPath,
+            mapPinLabel = "${result.make} ${result.fullModelTitle}".trim(),
             onDismiss = { showFileInfoSheet = false }
         )
     }
@@ -1065,7 +1068,7 @@ private fun SightingDetailPagerOverlay(
     var isCardCollapsed by remember { mutableStateOf(false) }
     var pendingReappraiseSighting by remember { mutableStateOf<VehicleSighting?>(null) }
     var localeSheetSighting by remember { mutableStateOf<VehicleSighting?>(null) }
-    var fileInfoPhotoPath by remember { mutableStateOf<String?>(null) }
+    var fileInfoSighting by remember { mutableStateOf<VehicleSighting?>(null) }
 
     Box(
         modifier = Modifier
@@ -1179,14 +1182,16 @@ private fun SightingDetailPagerOverlay(
             }
         }
 
+        val activeSighting = sightings.getOrNull(pagerState.currentPage.coerceIn(0, sightings.lastIndex))
         HudTopOverlayActions(
             onInfoClick = {
-                val active = sightings.getOrNull(pagerState.currentPage.coerceIn(0, sightings.lastIndex))
-                if (active != null) {
-                    fileInfoPhotoPath = active.photoPath
+                if (activeSighting != null) {
+                    fileInfoSighting = activeSighting
                 }
             },
             onCloseClick = onDismiss,
+            photoPath = activeSighting?.photoPath,
+            mapPinLabel = activeSighting?.let { "${it.recognition.make} ${it.recognition.fullModelTitle}".trim() },
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .statusBarsPadding()
@@ -1194,10 +1199,11 @@ private fun SightingDetailPagerOverlay(
         )
     }
 
-    fileInfoPhotoPath?.let { path ->
+    fileInfoSighting?.let { sighting ->
         PhotoFileInfoBottomSheet(
-            photoPath = path,
-            onDismiss = { fileInfoPhotoPath = null }
+            photoPath = sighting.photoPath,
+            mapPinLabel = "${sighting.recognition.make} ${sighting.recognition.fullModelTitle}".trim(),
+            onDismiss = { fileInfoSighting = null }
         )
     }
 

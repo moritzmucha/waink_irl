@@ -51,6 +51,7 @@ import androidx.compose.material.icons.filled.Flight
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.LocalShipping
+import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
@@ -75,6 +76,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -89,6 +91,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.exifinterface.media.ExifInterface
 import coil.compose.AsyncImage
@@ -146,20 +149,51 @@ fun HudCloseButton(
 }
 
 /**
- * Shared HUD-styled top-right action pair ("[ i ] [ X ]") for photo/result screens, keeping
- * file & EXIF inspection separate from the vehicle recognition HUD card.
+ * Shared HUD-styled top-right action cluster ("([ Map ]) [ i ] [ X ]") for photo/result screens,
+ * showing the Map shortcut dynamically when the photo contains EXIF GPS coordinates.
  */
 @Composable
 fun HudTopOverlayActions(
     onInfoClick: () -> Unit,
     onCloseClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    photoPath: String? = null,
+    mapPinLabel: String? = null
 ) {
+    val context = LocalContext.current
+    val gpsCoords by produceState<Pair<Double, Double>?>(initialValue = null, key1 = photoPath) {
+        value = photoPath?.let { readPhotoGpsCoordinates(it) }
+    }
+
     Row(
         modifier = modifier,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        gpsCoords?.let { (lat, lon) ->
+            Surface(
+                shape = CutCornerShape(8.dp),
+                color = HudColors.GlassBackdrop,
+                border = BorderStroke(1.dp, HudColors.HairlineBorder)
+            ) {
+                IconButton(
+                    onClick = {
+                        openLocationInMaps(
+                            context = context,
+                            latitude = lat,
+                            longitude = lon,
+                            label = mapPinLabel
+                        )
+                    }
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Map,
+                        contentDescription = "Show on map",
+                        tint = HudColors.TextPrimary
+                    )
+                }
+            }
+        }
         Surface(
             shape = CutCornerShape(8.dp),
             color = HudColors.GlassBackdrop,

@@ -1,22 +1,33 @@
 package com.waink.irl.ui.components
 
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
 import android.graphics.BitmapFactory
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CutCornerShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Map
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
@@ -27,6 +38,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -36,6 +48,7 @@ import com.waink.irl.ui.theme.HudColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.net.URLEncoder
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -58,7 +71,10 @@ data class PhotoFileInfo(
     val digitalZoom: String?,
     val flash: String?,
     val whiteBalance: String?,
-    val gpsLocation: String?
+    val gpsLocation: String?,
+    val gpsLatitude: Double? = null,
+    val gpsLongitude: Double? = null,
+    val gpsAltitude: String? = null
 ) {
     val hasCameraExif: Boolean
         get() = listOf(
@@ -187,6 +203,24 @@ internal object PhotoFileInfoFormatter {
         )
     }
 
+    fun buildGeoMapUri(latitude: Double, longitude: Double, label: String? = null): String {
+        val latStr = String.format(Locale.US, "%.6f", latitude)
+        val lonStr = String.format(Locale.US, "%.6f", longitude)
+        val cleanLabel = label?.trim()?.takeIf { it.isNotEmpty() }
+        return if (cleanLabel != null) {
+            val encoded = URLEncoder.encode(cleanLabel, "UTF-8").replace("+", "%20")
+            "geo:$latStr,$lonStr?q=$latStr,$lonStr($encoded)"
+        } else {
+            "geo:$latStr,$lonStr?q=$latStr,$lonStr"
+        }
+    }
+
+    fun buildOpenStreetMapUrl(latitude: Double, longitude: Double): String {
+        val latStr = String.format(Locale.US, "%.6f", latitude)
+        val lonStr = String.format(Locale.US, "%.6f", longitude)
+        return "https://www.openstreetmap.org/?mlat=$latStr&mlon=$lonStr#map=16/$latStr/$lonStr"
+    }
+
     fun orientationLabel(exifOrientation: Int): String = when (exifOrientation) {
         ExifInterface.ORIENTATION_NORMAL -> "Normal (0°)"
         ExifInterface.ORIENTATION_ROTATE_90 -> "Rotated 90° CW"
@@ -198,6 +232,19 @@ internal object PhotoFileInfoFormatter {
         ExifInterface.ORIENTATION_TRANSVERSE -> "Transverse"
         else -> "Unspecified"
     }
+}
+
+suspend fun readPhotoGpsCoordinates(photoPath: String): Pair<Double, Double>? = withContext(Dispatchers.IO) {
+    runCatching {
+        val file = File(photoPath)
+        if (!file.exists()) return@withContext null
+        val coords = ExifInterface(file.absolutePath).latLong ?: return@withContext null
+        if (coords.size >= 2 && coords[0].isFinite() && coords[1].isFinite()) {
+            coords[0] to coords[1]
+        } else {
+            null
+        }
+    }.getOrNull()
 }
 
 suspend fun readPhotoFileInfo(photoPath: String): PhotoFileInfo = withContext(Dispatchers.IO) {
@@ -281,8 +328,15 @@ suspend fun readPhotoFileInfo(photoPath: String): PhotoFileInfo = withContext(Di
             }
         }
 
-    val gps = exif?.latLong?.let { coords ->
+    val gpsCoords = exif?.latLong
+    val gps = gpsCoords?.let { coords ->
         PhotoFileInfoFormatter.formatGpsCoordinates(coords[0], coords[1])
+    }
+    val gpsAltitude = if (gpsCoords != null) {
+        val rawAlt = exif.getAltitude(Double.NaN)
+        if (rawAlt.isFinite()) "${rawAlt.roundToInt()} m" else null
+    } else {
+        null
     }
 
     PhotoFileInfo(
@@ -310,7 +364,10 @@ suspend fun readPhotoFileInfo(photoPath: String): PhotoFileInfo = withContext(Di
         digitalZoom = digitalZoomVal?.let { String.format(Locale.US, "%.1f×", it) },
         flash = flashVal,
         whiteBalance = wbVal,
-        gpsLocation = gps
+        gpsLocation = gps,
+        gpsLatitude = gpsCoords?.get(0),
+        gpsLongitude = gpsCoords?.get(1),
+        gpsAltitude = gpsAltitude
     )
 }
 
@@ -322,8 +379,10 @@ suspend fun readPhotoFileInfo(photoPath: String): PhotoFileInfo = withContext(Di
 @Composable
 fun PhotoFileInfoBottomSheet(
     photoPath: String,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    mapPinLabel: String? = null
 ) {
+    val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val info by produceState<PhotoFileInfo?>(initialValue = null, key1 = photoPath) {
         value = readPhotoFileInfo(photoPath)
@@ -462,10 +521,13 @@ fun PhotoFileInfoBottomSheet(
                     loaded.orientation?.let { add("Orientation" to it) }
                     loaded.flash?.let { add("Flash" to it) }
                     loaded.whiteBalance?.let { add("White balance" to it) }
-                    loaded.gpsLocation?.let { add("Location" to it) }
+                    loaded.gpsAltitude?.let { add("Altitude" to it) }
                 }
+                val hasGpsRow = loaded.gpsLocation != null &&
+                    loaded.gpsLatitude != null &&
+                    loaded.gpsLongitude != null
 
-                if (rows.isNotEmpty()) {
+                if (rows.isNotEmpty() || hasGpsRow) {
                     Surface(
                         shape = CutCornerShape(topStart = 12.dp, bottomEnd = 12.dp),
                         color = HudColors.SurfaceElevated,
@@ -500,8 +562,72 @@ fun PhotoFileInfoBottomSheet(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
-                                if (index < rows.lastIndex) {
+                                if (index < rows.lastIndex || hasGpsRow) {
                                     HorizontalDivider(color = HudColors.HairlineBorder.copy(alpha = 0.5f))
+                                }
+                            }
+
+                            if (hasGpsRow) {
+                                val lat = loaded.gpsLatitude!!
+                                val lon = loaded.gpsLongitude!!
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 7.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(end = 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = "Location",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = HudColors.TextSecondary
+                                        )
+                                        Text(
+                                            text = loaded.gpsLocation!!,
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                fontFamily = FontFamily.Monospace
+                                            ),
+                                            color = HudColors.TextPrimary
+                                        )
+                                    }
+                                    Surface(
+                                        modifier = Modifier.clickable {
+                                            openLocationInMaps(
+                                                context = context,
+                                                latitude = lat,
+                                                longitude = lon,
+                                                label = mapPinLabel
+                                            )
+                                        },
+                                        shape = CutCornerShape(topStart = 7.dp, bottomEnd = 7.dp),
+                                        color = HudColors.ElectricCyan.copy(alpha = 0.14f),
+                                        border = BorderStroke(1.dp, HudColors.ElectricCyan.copy(alpha = 0.7f))
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Map,
+                                                contentDescription = "Show on map",
+                                                tint = HudColors.ElectricCyan,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(5.dp))
+                                            Text(
+                                                text = "SHOW ON MAP",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = HudColors.ElectricCyan,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -515,6 +641,27 @@ fun PhotoFileInfoBottomSheet(
                 }
             }
         }
+    }
+}
+
+internal fun openLocationInMaps(
+    context: Context,
+    latitude: Double,
+    longitude: Double,
+    label: String?
+) {
+    val geoIntent = Intent(
+        Intent.ACTION_VIEW,
+        Uri.parse(PhotoFileInfoFormatter.buildGeoMapUri(latitude, longitude, label))
+    )
+    try {
+        context.startActivity(geoIntent)
+    } catch (_: ActivityNotFoundException) {
+        val webIntent = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse(PhotoFileInfoFormatter.buildOpenStreetMapUrl(latitude, longitude))
+        )
+        runCatching { context.startActivity(webIntent) }
     }
 }
 

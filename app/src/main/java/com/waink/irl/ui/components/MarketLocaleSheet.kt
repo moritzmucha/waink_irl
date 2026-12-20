@@ -148,7 +148,7 @@ fun MarketLocaleBottomSheet(
                         )
                         Column {
                             Text(
-                                text = if (locale.isCoupled) "Coupled Mode" else "Independent Mode",
+                                text = if (locale.isCoupled) "Coupled mode" else "Independent mode",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = HudColors.TextPrimary
                             )
