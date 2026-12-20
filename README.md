@@ -53,3 +53,9 @@ CameraX (Preview + ImageAnalysis + ImageCapture)
                      └─► LiveReticleOverlay / VehicleHudCard / TargetReticleOverlay
                            └─► SightingRepository (Room DB) + SettingsRepository (DataStore)
 ```
+
+## License
+
+`WAiNK_irl` is licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** — free for personal, hobby, and other noncommercial use and redistribution. Commercial use (including paid apps, subscriptions, or managed API services) requires a separate license from the author.
+
+Required Notice: Copyright Moritz Mucha (https://github.com/moritzmucha/waink_irl)
